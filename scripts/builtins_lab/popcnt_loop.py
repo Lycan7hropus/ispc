@@ -42,6 +42,17 @@ class InterruptedStage(RuntimeError):
     """An external operation might have happened already. Do not repeat it."""
 
 
+class AwaitingAgent(RuntimeError):
+    """A frozen proposal request waits for an external (OpenBot) agent; resume after it answers."""
+
+
+TERMINAL = {"converged", "round_limit", "budget", "agent_failure", "exhausted"}
+
+
+def backend(plan):
+    return plan.get("backend", "agy")
+
+
 def write_json(path, content):
     draft = path.with_suffix(".tmp")
     draft.write_text(json.dumps(content, indent=2, allow_nan=False) + "\n")
@@ -72,7 +83,9 @@ def executable(name):
 def pins(plan):
     paths = [Path(__file__).resolve(), variants.FRAME, Path(variants.__file__),
              Path(dispatch_agy.__file__), Path(runner.__file__), Path(screen.__file__),
-             LAB / screen.FIXTURES[FIXTURE]["harness"], Path(plan["compiler"]), Path(plan["agy"]), Path(plan["objcopy"])]
+             LAB / screen.FIXTURES[FIXTURE]["harness"], Path(plan["compiler"]), Path(plan["objcopy"])]
+    if backend(plan) == "agy":
+        paths.append(Path(plan["agy"]))
     return {str(path): runner.sha256(path) for path in paths}
 
 
@@ -86,7 +99,7 @@ def remaining(plan, limit):
 def load_archive(directory, plan):
     previous = read_json(directory / "plan.json")
     state = read_json(directory / "state.json")
-    if state["status"] not in {"converged", "round_limit", "budget", "agent_failure"}:
+    if state["status"] not in TERMINAL:
         raise ValueError("continue from a terminal campaign")
     if state["plan_sha"] != digest(previous) or previous["screen"] != plan["screen"]:
         raise ValueError("archive plan or benchmark settings differ")
@@ -142,7 +155,9 @@ def init_plan(directory, args):
     compiler_version = version.partition("\n")[0] or "unknown"
     plan = dict(schema=1, revision=revision, deadline=time.time() + args.budget,
                 round_limit=args.rounds, variants_per_round=args.variants,
-                compiler=compiler, agy=executable("agy"), objcopy=executable("llvm-objcopy-20"),
+                compiler=compiler, backend=args.backend,
+                agy=executable("agy") if args.backend == "agy" else None,
+                objcopy=executable("llvm-objcopy-20"),
                 host=dict(cpu_model=cpu_model, compiler_version=compiler_version),
                 research=research, seed=variants.seed(),
                 screen=dict(cpu=args.cpu, pairs=screen.DEFAULT_PAIRS, groups=32,
@@ -217,9 +232,17 @@ def feedback_packet(plan, incumbent, history):
 
 def backend_task(directory, plan):
     task = directory / "task.txt"
+    if backend(plan) == "openbot":
+        packet = f"Read {directory / 'scratch' / 'feedback.json'} first"
+        destination = f"Write only {directory / 'agent' / 'proposals.json'}"
+        memory = ("You may keep context from earlier rounds, but this packet is authoritative for what "
+                  "was tested and measured.\n")
+    else:
+        packet, destination, memory = "Read ../scratch/feedback.json first", "In the current folder, write only proposals.json", ""
     task.write_text(
         "Design improvements for an x86 AVX2 ISPC varying int64 popcnt register primitive.\n"
-        "Read ../scratch/feedback.json first. It contains the current incumbent graph, prior tested "
+        + memory +
+        f"{packet}. It contains the current incumbent graph, prior tested "
         "graphs, runner decisions and per-case results, and the frozen policy and research. "
         "Read archives as well as prior_rounds. Avoid known mechanisms unless a specific code-generation "
         "change addresses the recorded failure. A different ordering alone is not a new mechanism. "
@@ -236,10 +259,11 @@ def backend_task(directory, plan):
         "benchmarks, or emit native code. The controller renders and tests every proposal and owns "
         "all benchmark decisions.\n"
         + variants.instruction_prompt() + "\n"
-        + 'In the current folder, write only proposals.json with {"variants": [...]}. Each entry must have '
+        + destination + ' with {"variants": [...]}. Each entry must have '
         'exactly source, mechanism, prediction, falsifier (nonempty strings), and program ({"ops": [], "result": 0}). '
         f"Propose at most {plan['variants_per_round']} distinct candidates. "
-        "Return an empty variants list if the evidence does not support another mechanism.\n",
+        "Return an empty variants list only when no untested mechanism expressible in the operation list "
+        "remains; an empty list ends the campaign.\n",
         encoding="utf-8",
     )
     return task
@@ -257,7 +281,47 @@ def verify_feedback(directory, plan, incumbent, history):
     return marker
 
 
+def propose_openbot(directory, plan, incumbent, history):
+    """Freeze a request for a persistent OpenBot agent, then consume its answer on resume."""
+    output, evidence = directory / "agent", directory / "agent-evidence"
+    marker, request = directory / "dispatch-started.json", directory / "awaiting-agent.json"
+    if not marker.exists():
+        scratch = directory / "scratch"
+        scratch.mkdir(exist_ok=True)
+        output.mkdir(exist_ok=True)
+        feedback = scratch / "feedback.json"
+        write_json(feedback, feedback_packet(plan, incumbent, history))
+        task = backend_task(directory, plan)
+        remaining(plan, 1)
+        write_json(marker, {"task_sha256": runner.sha256(task), "feedback_sha256": runner.sha256(feedback),
+                            "backend": "openbot", "requested_at": time.time()})
+        write_json(request, dict(round=history[-1]["round"], task=str(task), feedback=str(feedback),
+                                 proposals=str(output / "proposals.json")))
+    frozen = verify_feedback(directory, plan, incumbent, history)
+    proposals = output / "proposals.json"
+    if proposals.is_symlink() or (proposals.exists() and not proposals.is_file()):
+        raise ValueError("agent proposals must be a regular file")
+    if not proposals.exists():
+        raise AwaitingAgent(f"awaiting_agent {request}")
+    try:
+        content = read_json(proposals, MAX_INPUT)
+    except json.JSONDecodeError as error:
+        raise AwaitingAgent(f"awaiting_agent {request}: proposals.json is not valid JSON ({error})") from error
+    sha = runner.sha256(proposals)
+    receipt = evidence / "dispatch.json"
+    if receipt.exists():
+        if read_json(receipt, MAX_INPUT).get("proposals_sha256") != sha:
+            raise ValueError("agent proposals changed after the runner received them")
+    else:
+        evidence.mkdir(exist_ok=True)
+        write_json(receipt, dict(status="received", backend="openbot", task_sha256=frozen["task_sha256"],
+                                 proposals_sha256=sha, received_at=time.time()))
+    return content
+
+
 def propose(directory, plan, incumbent, history):
+    if backend(plan) == "openbot":
+        return propose_openbot(directory, plan, incumbent, history)
     output, evidence = directory / "agent", directory / "agent-evidence"
     marker = directory / "dispatch-started.json"
     if not marker.exists():
@@ -575,6 +639,10 @@ def verify_history(directory, state, plan):
         raise ValueError("recorded incumbent or convergence count differs from round history")
     if state["status"] == "converged" and not (0 < plan["policy"]["patience"] == no_progress):
         raise ValueError("recorded convergence has no supporting history")
+    if state["status"] == "exhausted" and not (
+            state["rounds"] and state["rounds"][-1].get("outcome") == "no_promotion"
+            and state["rounds"][-1]["variants"] == []):
+        raise ValueError("recorded exhaustion has no empty final proposal round")
     seed_program = directory / "seed" / "program.json"
     if seed_program.exists() and read_json(seed_program) != plan["seed"]:
         raise ValueError("recorded seed program differs from frozen plan")
@@ -679,6 +747,10 @@ def run_campaign(directory, plan, state):
             state["incumbent"] = winner
         state["no_progress"] = state["no_progress"] + 1 if outcome == "no_promotion" else 0
         checkpoint()
+        if not row["variants"]:
+            # The agent found no untested mechanism; repeating the same packet cannot add evidence.
+            stop("exhausted")
+            return
         if patience and state["no_progress"] >= patience:
             stop("converged")
             return
@@ -695,6 +767,8 @@ def main(argv=None):
     parser.add_argument("--patience", type=int, help="rounds without promotion before stopping (0 disables)")
     parser.add_argument("--research", type=Path, help="public research notes to include in the frozen agent task")
     parser.add_argument("--continue-from", type=Path, help="inherit a terminal campaign's incumbent and attempts")
+    parser.add_argument("--backend", choices=("agy", "openbot"),
+                        help="agy runs the CLI per round; openbot pauses (exit 3) for a persistent OpenBot agent")
     args = parser.parse_args(argv)
     directory = args.output.resolve()
     if directory.is_relative_to(REPO):
@@ -706,7 +780,7 @@ def main(argv=None):
             plan_path, state_path = directory / "plan.json", directory / "state.json"
             options = dict(cpu=args.cpu, cxx=args.cxx, rounds=args.rounds,
                            variants=args.variants, budget=args.budget, patience=args.patience,
-                           research=args.research, continue_from=args.continue_from)
+                           research=args.research, continue_from=args.continue_from, backend=args.backend)
             if plan_path.exists():
                 if any(value is not None for value in options.values()):
                     raise ValueError("resume with the output path alone; campaign inputs are frozen")
@@ -715,7 +789,7 @@ def main(argv=None):
                 if any(path.name != "controller.lock" for path in directory.iterdir()):
                     raise ValueError("new campaign requires an empty output directory")
                 for key, default in dict(cpu=12, cxx="clang++-20", rounds=4, variants=3, budget=3600,
-                                         patience=PATIENCE).items():
+                                         patience=PATIENCE, backend="agy").items():
                     if getattr(args, key) is None:
                         setattr(args, key, default)
                 if args.cpu < 0 or not 1 <= args.rounds <= 32 or not 1 <= args.variants <= 4 or not 60 <= args.budget <= 21600:
@@ -734,7 +808,10 @@ def main(argv=None):
             write_json(state_path, state)
             run_campaign(directory, plan, state)
             print(state["status"])
-            return 0 if state["status"] in {"converged", "round_limit", "budget"} else 2
+            return 0 if state["status"] in {"converged", "round_limit", "budget", "exhausted"} else 2
+    except AwaitingAgent as waiting:
+        print(str(waiting))
+        return 3
     except (OSError, KeyError, TypeError, ValueError, InterruptedStage, subprocess.SubprocessError) as error:
         print(str(error), file=sys.stderr)
         return 2

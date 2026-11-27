@@ -286,6 +286,60 @@ class LoopTests(unittest.TestCase):
         rows["even"]["ci95"] = [1.04, 1.06]
         self.assertEqual(loop.classify(rows, 0.01, self.plan["policy"]), "regression")
 
+    def openbot_plan(self):
+        self.plan.update(backend="openbot", round_limit=4, screen={"cpu": 12}, host={"cpu_model": "Rocket Lake"},
+                         research="")
+        self.plan["policy"].update(patience=0)
+        self.state = loop.new_state(self.plan)
+
+    def test_openbot_backend_pauses_resumes_and_feeds_results_back(self):
+        self.openbot_plan()
+        program = alternate()
+        with (patch.object(loop, "kernel_binary", side_effect=self.make_binary),
+              patch.object(loop, "screen_trial", side_effect=self.fake_screen) as screen):
+            with self.assertRaises(loop.AwaitingAgent):
+                loop.run_campaign(self.path, self.plan, self.state)
+            request = loop.read_json(self.path / "round-01" / "awaiting-agent.json")
+            task = Path(request["task"]).read_text()
+            self.assertIn(request["feedback"], task)
+            self.assertIn(request["proposals"], task)
+            # Resuming without an answer pauses again and does not rewrite the frozen request.
+            marker = (self.path / "round-01" / "dispatch-started.json").read_text()
+            with self.assertRaises(loop.AwaitingAgent):
+                loop.run_campaign(self.path, self.plan, self.state)
+            self.assertEqual((self.path / "round-01" / "dispatch-started.json").read_text(), marker)
+            Path(request["proposals"]).write_text("{not json")
+            with self.assertRaisesRegex(loop.AwaitingAgent, "not valid JSON"):
+                loop.run_campaign(self.path, self.plan, self.state)
+            loop.write_json(Path(request["proposals"]), {"variants": [proposal(program)]})
+            with self.assertRaises(loop.AwaitingAgent):
+                loop.run_campaign(self.path, self.plan, self.state)
+            self.assertEqual(screen.call_count, 2)
+            self.assertEqual(self.state["rounds"][0]["outcome"], "promoted")
+            second = loop.read_json(self.path / "round-02" / "scratch" / "feedback.json")
+            self.assertEqual(second["incumbent"]["program"], program)
+            self.assertEqual(second["prior_rounds"][0]["variants"][0]["verdict"], "eligible")
+            self.verify_test_history(self.state)
+            # Changing an answer after the runner consumed it is rejected.
+            loop.write_json(Path(request["proposals"]), {"variants": []})
+            with self.assertRaisesRegex(ValueError, "changed after the runner received"):
+                loop.propose(self.path / "round-01", self.plan, variants.seed(), self.state["rounds"][:1])
+
+    def test_empty_proposal_round_ends_campaign_as_exhausted(self):
+        self.openbot_plan()
+        with patch.object(loop, "kernel_binary", side_effect=self.make_binary):
+            with self.assertRaises(loop.AwaitingAgent):
+                loop.run_campaign(self.path, self.plan, self.state)
+            loop.write_json(self.path / "round-01" / "agent" / "proposals.json", {"variants": []})
+            loop.run_campaign(self.path, self.plan, self.state)
+        self.assertEqual(self.state["status"], "exhausted")
+        self.assertEqual(len(self.state["rounds"]), 1)
+        self.verify_test_history(self.state)
+        broken = deepcopy(self.state)
+        broken["rounds"][0]["variants"] = [dict(verdict="admission_rejected", reason="x")]
+        with self.assertRaisesRegex(ValueError, "exhaustion"):
+            loop.verify_history(self.path, broken, self.plan)
+
 
 if __name__ == "__main__":
     unittest.main()
