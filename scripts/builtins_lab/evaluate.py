@@ -30,7 +30,7 @@ TOOLS = ('run.py', 'validate_shuffle.py', 'build_shuffle_bench.py', 'evaluate.py
          'paired.py', 'screen.py', 'official_popcnt.py')
 POLICY_KEYS = {'repo', 'baseline_revision', 'llvm', 'cache', 'type', 'cpu',
                'runs', 'repetitions', 'min_gain', 'max_regression', 'jobs', 'timeout',
-               'packet', 'packet_sha256', 'protocol', 'pairs', 'layout_pad', 'official_popcnt'}
+               'packet', 'packet_sha256', 'protocol', 'pairs', 'layout_pad', 'official_popcnt', 'aa_recovery_cpu'}
 LIT_RESULT = re.compile(r'^(FAIL|XPASS|TIMEOUT|UNRESOLVED): ispc :: (\S+)', re.MULTILINE)
 # utils/lit prints 'Testing Time:' and then one count per non-empty status once every test has run.
 LIT_DONE = re.compile(r'^Testing Time: ', re.MULTILINE)
@@ -93,6 +93,11 @@ def validate_policy(policy):
         raise ValueError('type must be int16, int64, or double')
     if type(policy.get('cpu')) is not int or policy['cpu'] not in os.sched_getaffinity(0):
         raise ValueError('cpu must be available to this process')
+    if 'aa_recovery_cpu' in policy:
+        recovery_cpu = policy['aa_recovery_cpu']
+        if (policy.get('protocol') != 'paired' or type(recovery_cpu) is not int
+                or recovery_cpu == policy['cpu'] or recovery_cpu not in os.sched_getaffinity(0)):
+            raise ValueError('aa_recovery_cpu must be a different available CPU with paired T1')
     for key, minimum in (('runs', 3), ('repetitions', 2), ('jobs', 1), ('timeout', 1)):
         if type(policy.get(key)) is not int or policy[key] < minimum:
             raise ValueError(f'{key} must be an integer >= {minimum}')
@@ -430,8 +435,12 @@ class Evaluation:
                 job.pop(key)
             job.update(pairs=self.policy['pairs'],
                        control_cases=[case for case in cases if case.startswith('control_')])
-            if not confirmation:
+            if confirmation:
+                job['cpu'] = self.report['discovery']['measurement_cpu']
+            else:
                 job['layout_baseline'] = str(self.layout_binary())
+                if 'aa_recovery_cpu' in self.policy:
+                    job['aa_recovery_cpu'] = self.policy['aa_recovery_cpu']
         (self.out / f'{label}-job.json').write_text(json.dumps(job, indent=2) + '\n')
         directory = self.out / label
         directory.mkdir()
@@ -442,6 +451,11 @@ class Evaluation:
         else:
             result = runner.experiment(job, directory)
         self.report[label] = dict(status=result['status'], report=str(directory / 'report.json'))
+        if paired_protocol:
+            self.report[label].update(measurement_cpu=result['measurement_cpu'],
+                                      aa_gate=result.get('aa_gate'), aa_attempts=[
+                                          dict(cpu=attempt['cpu'], **attempt['gate'])
+                                          for attempt in result.get('aa_attempts', [])])
         self.save()
         return result['status']
 
@@ -497,17 +511,22 @@ class Evaluation:
         print('official-popcnt', flush=True)
         self.report['official_popcnt'] = dict(status='running', report=str(directory / 'report.json'))
         self.save()
+        cpu = self.report['confirmation']['measurement_cpu']
+        recovery_cpu = self.policy.get('aa_recovery_cpu')
         try:
             result = official_popcnt.evaluate(
                 self.source, self.build, self.llvm, self.home / 'baseline-ispc', self.out / 'candidate-ispc',
                 [self.oracle_binary(label) for label in ('baseline', 'candidate')], directory,
-                cpu=self.policy['cpu'], min_gain=self.policy['min_gain'],
+                cpu=cpu, aa_recovery_cpu=recovery_cpu if recovery_cpu != cpu else None,
+                min_gain=self.policy['min_gain'],
                 max_regression=self.policy['max_regression'], timeout=self.policy['timeout'])
         except Exception:
             self.report['official_popcnt']['status'] = 'failed'
             raise
         self.report['official_popcnt'].update(
-            status=result['status'], aa_gate=result['aa_gate'],
+            status=result['status'], aa_gate=result['aa_gate'], measurement_cpu=result['measurement_cpu'],
+            aa_attempts=[dict(cpu=attempt['cpu'], **attempt['gate'])
+                         for attempt in result.get('aa_attempts', [])],
             cases=[{key: row[key] for key in ('name', 'status', 'control', 'trimmed_mean_ratio', 'ci95')}
                    for row in result.get('cases', [])])
         return result['status']

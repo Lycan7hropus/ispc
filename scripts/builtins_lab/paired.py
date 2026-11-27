@@ -11,7 +11,8 @@ percentile-bootstrap 95% CI (screen.trimmed_mean / screen.bootstrap_ci).
 
 Discovery (thresholds=None), all fixed before any timing:
   1. A/A gate: `pairs` pairs of baseline vs baseline. Every case's CI must lie inside
-     [1 - min_gain, 1 + max_regression]; otherwise status aa_gate_failed, no A/B.
+     [1 - min_gain, 1 + max_regression]. An optional, predeclared aa_recovery_cpu
+     gets one full retry after a failed gate. If both fail, there is no A/B.
   2. Layout control: `pairs` pairs of baseline vs layout_baseline (the same baseline
      objects relinked with padding in front of the ISPC object). Not a gate.
   3. Per-case thresholds: gain = max(min_gain, A/A excursion, layout excursion),
@@ -53,6 +54,11 @@ def validate(job, thresholds):
             raise ValueError(f'{key} must be between 0 and 0.5')
     if type(job.get('cpu')) is not int or job['cpu'] not in os.sched_getaffinity(0):
         raise ValueError('cpu must name one CPU available to this process')
+    if 'aa_recovery_cpu' in job:
+        recovery_cpu = job['aa_recovery_cpu']
+        if (thresholds is not None or type(recovery_cpu) is not int
+                or recovery_cpu == job['cpu'] or recovery_cpu not in os.sched_getaffinity(0)):
+            raise ValueError('aa_recovery_cpu must be a different available CPU in discovery')
     if type(job.get('timeout')) is not int or job['timeout'] < 1:
         raise ValueError('timeout must be a positive integer')
     if job.get('metric', 'cpu_time') not in ('cpu_time', 'real_time'):
@@ -150,29 +156,56 @@ def experiment(job, out, thresholds=None):
     with runner.host_access(exclusive=True), lock_path.open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         labels = ('baseline', 'candidate') + (() if thresholds else ('layout_baseline',))
-        report = dict(status='failed', protocol=PROTOCOL, phase='confirmation' if thresholds else 'discovery',
+        report = dict(status='running', protocol=PROTOCOL, phase='confirmation' if thresholds else 'discovery',
                       job=job, platform=platform.platform(), affinity=sorted(os.sched_getaffinity(0)),
                       binaries={label: runner.sha256(Path(job[label])) for label in labels})
 
         def save():
-            (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
+            draft = out / 'report.json.tmp'
+            draft.write_text(json.dumps(report, indent=2) + '\n')
+            draft.replace(out / 'report.json')
+
+        def verify_binaries():
+            for label in labels:
+                if runner.sha256(Path(job[label])) != report['binaries'][label]:
+                    raise ValueError(f'{label} binary changed during experiment')
 
         try:
-            for i, argv in enumerate(job['checks']):
-                runner.command(argv, out / f'check-{i}.log', job['timeout'], job['cpu'])
-            if thresholds is None:
-                data = run_arm('aa', job['baseline'], job['baseline'], job, out)
+            cpus = [job['cpu']]
+            if 'aa_recovery_cpu' in job:
+                cpus.append(job['aa_recovery_cpu'])
+                report['aa_attempts'] = []
+            measurement = job
+            for index, cpu in enumerate(cpus):
+                measurement = dict(job, cpu=cpu)
+                prefix = 'recovery-' if index else ''
+                for i, argv in enumerate(job['checks']):
+                    runner.command(argv, out / f'{prefix}check-{i}.log', job['timeout'], cpu)
+                if thresholds is not None:
+                    break
+                load_before = os.getloadavg()
+                arm = prefix + 'aa'
+                data = run_arm(arm, job['baseline'], job['baseline'], measurement, out)
+                verify_binaries()
                 aa = {case: summarize(data[case]) for case in job['expected_cases']}
-                report['aa_arm'] = aa
-                failed = [case for case, s in aa.items()
-                          if not (1 - job['min_gain'] <= s['ci95'][0] and s['ci95'][1] <= 1 + job['max_regression'])]
-                report['aa_gate'] = dict(passed=not failed, failed_cases=failed,
-                                         bounds=[1 - job['min_gain'], 1 + job['max_regression']])
-                if failed:
-                    report['status'] = 'aa_gate_failed'
-                    return report
+                low, high = 1 - job['min_gain'], 1 + job['max_regression']
+                failed = [case for case, summary in aa.items()
+                          if not (low <= summary['ci95'][0] and summary['ci95'][1] <= high)]
+                gate = dict(passed=not failed, failed_cases=failed, bounds=[low, high])
+                report.update(aa_arm=aa, aa_gate=gate)
+                if 'aa_attempts' in report:
+                    report['aa_attempts'].append(dict(cpu=cpu, raw_prefix=arm, gate=gate, cases=aa,
+                                                      load_before=load_before, load_after=os.getloadavg()))
                 save()
-                data = run_arm('layout', job['baseline'], job['layout_baseline'], job, out)
+                if not failed:
+                    break
+            if thresholds is None and failed:
+                report.update(status='aa_gate_failed', measurement_cpu=None)
+                return report
+            report['measurement_cpu'] = measurement['cpu']
+            save()
+            if thresholds is None:
+                data = run_arm('layout', job['baseline'], job['layout_baseline'], measurement, out)
                 layout = {case: summarize(data[case]) for case in job['expected_cases']}
                 report['layout_arm'] = layout
                 thresholds = {case: dict(
@@ -181,7 +214,7 @@ def experiment(job, out, thresholds=None):
                     for case in job['expected_cases']}
                 save()
             report['thresholds'] = thresholds
-            data = run_arm('ab', job['baseline'], job['candidate'], job, out)
+            data = run_arm('ab', job['baseline'], job['candidate'], measurement, out)
             rows = []
             for case in sorted(job['expected_cases']):
                 summary = summarize(data[case])
@@ -189,12 +222,10 @@ def experiment(job, out, thresholds=None):
                                  candidate_seconds=data[case]['second'], threshold=thresholds[case],
                                  status=verdict(summary, thresholds[case]),
                                  control=case in job.get('control_cases', []), **summary))
-            for label in labels:
-                if runner.sha256(Path(job[label])) != report['binaries'][label]:
-                    raise ValueError(f'{label} binary changed during experiment')
+            verify_binaries()
             report.update(cases=rows, status=overall(rows, job.get('control_cases', [])))
         except Exception as error:
-            report['error'] = str(error)
+            report.update(status='failed', error=str(error))
             raise
         finally:
             save()

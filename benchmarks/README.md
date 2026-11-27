@@ -695,7 +695,8 @@ python3 scripts/builtins_lab/focus.py /absolute/job.json \
 The runner freezes the job, protocol and current tools, acquires the same exclusive
 host lock as other lab timings, verifies inputs, runs every oracle, then verifies
 both exact filtered inventories before timing. Three pairs use AB, BA, AB order;
-each process uses one repetition and 0.01 seconds minimum time per case. Missing,
+each process uses one repetition and passes a 0.01-second minimum-time flag.
+A case's registered minimum overrides that flag. Missing,
 duplicate, failed or nonpositive/nonfinite measurement rows invalidate the trial.
 Time units are normalized before ratios. All identities are checked again after
 measurement. Outputs retain raw JSON, logs, commands, paired ratios and descriptive
@@ -717,6 +718,15 @@ costs time outside this run. Record that cost separately. T2 and fresh confirmat
 remain necessary for a production decision; this runner never rewrites old T2
 results or automatically promotes a candidate.
 
+For a gated comparison, pass the stock-versus-stock job as the positional job
+and add `--comparison-job /absolute/ab.json --comparison-job-sha256 SHA256_OF_AB_JOB`.
+The jobs must pin the same stock binary, cases and provenance. Every A/A pair
+must fall within 0.95..1.05 before the runner starts A/B. An optional
+`--aa-recovery-cpu CPU` runs one fresh A/A on a preselected alternate CPU after a
+failed gate. The runner holds the host lock across both attempts and A/B,
+preserves each attempt, and returns `aa_gate_failed` if neither CPU passes.
+A successful A/B is still an exploratory result.
+
 ### Paired T1 timing protocol (`"protocol": "paired"`)
 
 With a fixture packet, an `evaluate.py` policy may add `"protocol": "paired"`,
@@ -729,7 +739,13 @@ All of this is frozen before timing:
   AB/BA order alternating between pairs; each process runs every frozen case once.
   Per case: 20% trimmed mean of per-pair cpu_time ratios, seeded bootstrap CI95.
 - A/A gate: baseline vs baseline. Every case's CI must lie inside
-  [1 - min_gain, 1 + max_regression], otherwise `aa_gate_failed` and no A/B.
+  [1 - min_gain, 1 + max_regression]. A policy can name one alternate
+  `aa_recovery_cpu` before timing. The adapter selects the next allowed
+  CPU on a different physical core when Linux exposes topology. Set
+  `BENCH_AA_RECOVERY_CPU` to override that choice. If the first gate fails,
+  the runner keeps its evidence and reruns the entire gate once on the alternate
+  CPU. If both gates fail, the report records `aa_gate_failed` and the failed
+  cases per attempt. Layout and A/B use the CPU that passed.
 - Layout control (not a gate, not tuning): baseline vs the same objects relinked
   with `layout_pad` bytes before the ISPC object. The evaluator verifies that all
   ISPC symbols moved by one offset off their 64-byte phase and the inventory holds.
@@ -738,7 +754,8 @@ All of this is frozen before timing:
 - A/B: `improvement` if CI_high < 1 - threshold, `regression` if CI_low > 1 +
   threshold, else inconclusive. Any non-control regression wins, then any moved
   `control_*` case (`control_moved`), then improvement (`candidate_for_confirmation`).
-- Confirmation is a fresh A/B with discovery's frozen thresholds.
+- Confirmation is a fresh A/B with discovery's frozen thresholds on the CPU
+  that passed discovery.
 
 Lit gates accept failures that the cached baseline already had (recorded in
 `baseline.json` and `evaluation.json`); the candidate may add none, and a lit run

@@ -2,6 +2,7 @@
 # Copyright (c) 2026, Intel Corporation
 # SPDX-License-Identifier: BSD-3-Clause
 """Paired T1 protocol tests; synthetic Google Benchmark stand-ins test decisions, not ISPC."""
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import evaluate
 import paired
@@ -117,6 +119,33 @@ class PairedTests(unittest.TestCase):
         self.assertNotIn('cases', report)
         self.assertEqual(list(out.glob('ab-*')), [])
         self.assertEqual(list(out.glob('layout-*')), [])
+
+    def test_recovery_keeps_failed_evidence_and_gates_ab_on_alternate_cpu(self):
+        base = self.fake('base', {})
+        job = self.job(base, self.fake('candidate', {}), self.fake('layout', {}), aa_recovery_cpu=9)
+        job['cpu'] = 2
+        for recovery_passes in (False, True):
+            with self.subTest(recovery_passes=recovery_passes):
+                calls = []
+
+                def run_arm(label, first, second, measurement, out):
+                    calls.append((label, measurement['cpu']))
+                    ratio = 1.09 if label == 'aa' or (label == 'recovery-aa' and not recovery_passes) else 1.0
+                    return {name: dict(first=[1.0] * 20, second=[ratio] * 20) for name in CASES}
+
+                with mock.patch.object(paired.os, 'sched_getaffinity', return_value={2, 9}), \
+                     mock.patch.object(paired.runner, 'host_access', return_value=contextlib.nullcontext()), \
+                     mock.patch.object(paired.tempfile, 'gettempdir', return_value=str(self.root)), \
+                     mock.patch.object(paired.runner, 'command'), mock.patch.object(paired, 'run_arm', run_arm):
+                    report, out = self.run_job(f'recovery-{recovery_passes}', job)
+                self.assertEqual(report['measurement_cpu'], 9 if recovery_passes else None)
+                self.assertEqual([attempt['gate']['passed'] for attempt in report['aa_attempts']],
+                                 [False, recovery_passes])
+                self.assertEqual(report['aa_attempts'][0]['gate']['failed_cases'], CASES)
+                self.assertEqual(json.loads((out / 'report.json').read_text()), json.loads(json.dumps(report)))
+                self.assertEqual(calls, [('aa', 2), ('recovery-aa', 9)] +
+                                 ([('layout', 9), ('ab', 9)] if recovery_passes else []))
+                self.assertEqual(report['status'], 'no_material_improvement' if recovery_passes else 'aa_gate_failed')
 
     def test_layout_shift_raises_threshold_above_bound(self):
         base = self.fake('base', {})

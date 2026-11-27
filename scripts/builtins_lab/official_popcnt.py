@@ -22,7 +22,8 @@ CONTROLS = [case for case in CASES if '_varying_int64_' not in case]
 
 
 def evaluate(source, build, llvm, baseline, candidate, oracles, out, *,
-             cpu, pairs=80, min_time=0.1, min_gain=0.03, max_regression=0.03, timeout=300):
+             cpu, pairs=80, min_time=0.1, min_gain=0.03, max_regression=0.03, timeout=300,
+             aa_recovery_cpu=None):
     out.mkdir(parents=True, exist_ok=False)
     benchmark = source / 'benchmarks/01_trivial/03_popcnt'
     common = source / 'benchmarks/common.h'
@@ -107,6 +108,8 @@ def evaluate(source, build, llvm, baseline, candidate, oracles, out, *,
                filter='^(' + '|'.join(re.escape(case) for case in CASES) + ')$',
                checks=[[str(oracle)] for oracle in oracles],
                **{label: str(binary) for label, binary in binaries.items()})
+    if aa_recovery_cpu is not None:
+        job['aa_recovery_cpu'] = aa_recovery_cpu
     (out / 'job.json').write_text(json.dumps(job, indent=2) + '\n')
     return paired.experiment(job, out)
 
@@ -117,6 +120,7 @@ def main():
         parser.add_argument('--' + option, type=Path, required=True)
     parser.add_argument('--oracle', type=Path, action='append', required=True)
     parser.add_argument('--cpu', type=int, required=True)
+    parser.add_argument('--aa-recovery-cpu', type=int)
     parser.add_argument('--pairs', type=int, default=80)
     parser.add_argument('--min-time', type=float, default=0.1)
     args = parser.parse_args()
@@ -126,7 +130,7 @@ def main():
         report = evaluate(args.source.resolve(), args.build.resolve(), args.llvm.resolve(),
                           args.baseline.resolve(), args.candidate.resolve(),
                           [path.resolve() for path in args.oracle], args.output.resolve(),
-                          cpu=args.cpu, pairs=args.pairs, min_time=args.min_time)
+                          cpu=args.cpu, pairs=args.pairs, min_time=args.min_time, aa_recovery_cpu=args.aa_recovery_cpu)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(error, file=sys.stderr)
         return 1

@@ -162,6 +162,37 @@ class FocusTests(unittest.TestCase):
         self.assertEqual([row['median_ratio'] for row in report['cases']], [.5, .5])
         self.assertTrue((self.output / 'protocol.json').exists())
 
+    def test_comparison_recovery_repeats_only_aa_until_one_cpu_passes(self):
+        aa_job = dict(self.job, candidate=self.job['baseline'])
+        aa_path = self.root / 'aa.json'
+        aa_path.write_text(json.dumps(aa_job))
+        aa = (aa_path, runner.sha256(aa_path))
+        ab = (self.job_path, self.job_hash)
+
+        for recovery_passes in (False, True):
+            with self.subTest(recovery_passes=recovery_passes):
+                calls = []
+
+                def probe(path, digest, output, cpu, *, lock_held):
+                    self.assertTrue(lock_held)
+                    calls.append((path, cpu))
+                    high = 1.09 if cpu == 2 or not recovery_passes else 1.0
+                    return dict(status='focused_panel_complete_not_accepted', cases=[
+                        dict(name='alpha', observed_ratio_range=[1.0, high])])
+
+                with mock.patch.object(focus.os, 'sched_getaffinity', return_value={2, 9}), \
+                     mock.patch.object(runner, 'host_access', return_value=contextlib.nullcontext()) as lock, \
+                     mock.patch.object(focus, 'probe', probe):
+                    report = focus.compare(aa, ab, self.root / str(recovery_passes), 2, 9)
+                self.assertEqual(report['attempts'][0]['failed_cases'], ['alpha'])
+                self.assertEqual([attempt['cpu'] for attempt in report['attempts']], [2, 9])
+                self.assertEqual(calls, [(aa_path, 2), (aa_path, 9)] +
+                                 ([(self.job_path, 9)] if recovery_passes else []))
+                lock.assert_called_once()
+                self.assertFalse(report['accepted'])
+                self.assertEqual(report['status'], 'focused_panel_complete_not_accepted'
+                                 if recovery_passes else 'aa_gate_failed')
+
     def test_preflight_inventory_failure_prevents_any_timing(self):
         def execute(argv, output, timeout):
             self.fake_execute(argv, output, timeout)

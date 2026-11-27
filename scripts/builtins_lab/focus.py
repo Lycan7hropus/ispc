@@ -4,6 +4,7 @@
 """Short real-caller T1 probe of trusted, hash-pinned existing binaries."""
 
 import argparse
+from contextlib import nullcontext
 import hashlib
 import json
 import math
@@ -20,6 +21,7 @@ import run as runner
 
 SIDES = ("baseline", "candidate")
 ORDER = (SIDES, tuple(reversed(SIDES)), SIDES)
+AA_BOUNDS = (0.95, 1.05)
 LIMITATIONS = [
     "Exploratory T1 only; no patch acceptance or statistical confidence claim.",
     "Three short pairs do not establish a 2% regression bound.",
@@ -111,7 +113,15 @@ def read_iterations(path, expected):
     return result
 
 
-def probe(job_path, expected_hash, output, cpu):
+def pinned_job(path, expected_hash):
+    original = identity(dict(path=str(path), sha256=expected_hash))
+    content = path.read_bytes()
+    if hashlib.sha256(content).hexdigest() != original["sha256"]:
+        raise ValueError("job hash mismatch")
+    return original, content, validate(json.loads(content))
+
+
+def probe(job_path, expected_hash, output, cpu, *, lock_held=False):
     started = time.monotonic()
     # Never overwrite an earlier trial, even one that failed before preflight.
     output.mkdir(parents=True, exist_ok=False)
@@ -121,11 +131,7 @@ def probe(job_path, expected_hash, output, cpu):
     try:
         if type(cpu) is not int or cpu not in os.sched_getaffinity(0):
             raise ValueError("CPU unavailable")
-        original = identity(dict(path=str(job_path), sha256=expected_hash))
-        job_bytes = job_path.read_bytes()
-        if hashlib.sha256(job_bytes).hexdigest() != original["sha256"]:
-            raise ValueError("job hash mismatch")
-        job = validate(json.loads(job_bytes))
+        original, job_bytes, job = pinned_job(job_path, expected_hash)
         taskset = Path(shutil.which("taskset") or "missing-taskset").resolve(strict=True)
         inputs = ([original, *[job[s] for s in SIDES], *job["checks"], *job["provenance"]] +
                   [dict(path=str(p), sha256=runner.sha256(p)) for p in
@@ -149,7 +155,8 @@ def probe(job_path, expected_hash, output, cpu):
         report["setup_seconds"] = time.monotonic() - started
         stage = "queue"
         queued = time.monotonic()
-        with runner.host_access(exclusive=True, deadline=queued + 30):
+        lock = nullcontext() if lock_held else runner.host_access(exclusive=True, deadline=queued + 30)
+        with lock:
             report["queue_seconds"] = time.monotonic() - queued
             active_end = time.monotonic() + 60
             stage = "preflight"
@@ -218,16 +225,81 @@ def probe(job_path, expected_hash, output, cpu):
     return report
 
 
+
+def compare(aa_input, ab_input, output, cpu, recovery_cpu=None):
+    """Run a pinned stock comparison and retry its full gate once on a second CPU."""
+    cpus = [cpu] if recovery_cpu is None else [cpu, recovery_cpu]
+    if (len(set(cpus)) != len(cpus) or
+            any(type(core) is not int or core not in os.sched_getaffinity(0) for core in cpus)):
+        raise ValueError("comparison requires distinct available CPUs")
+    aa_identity, _, aa_job = pinned_job(*aa_input)
+    ab_identity, _, ab_job = pinned_job(*ab_input)
+    if (aa_job["baseline"] != aa_job["candidate"] or
+            any(aa_job[key] != ab_job[key] for key in ("baseline", "cases", "provenance"))):
+        raise ValueError("A/A must compare the same stock binary with the A/B case inventory and provenance")
+    output.mkdir(parents=True, exist_ok=False)
+    report = dict(status="running", accepted=False, aa_bounds=AA_BOUNDS, cpus=cpus,
+                  aa_job=aa_identity, ab_job=ab_identity, attempts=[])
+
+    def save():
+        draft = output / "report.json.tmp"
+        draft.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+        draft.replace(output / "report.json")
+
+    save()
+    try:
+        with runner.host_access(exclusive=True, deadline=time.monotonic() + 30):
+            for index, core in enumerate(cpus):
+                directory = output / ("aa-recovery" if index else "aa")
+                result = probe(*aa_input, directory, core, lock_held=True)
+                attempt = dict(cpu=core, status=result["status"], report=str(directory / "report.json"))
+                report["attempts"].append(attempt)
+                if result["status"] == "failed":
+                    report["status"] = "failed"
+                    break
+                low, high = AA_BOUNDS
+                failed = [row["name"] for row in result["cases"]
+                          if row["observed_ratio_range"][0] < low or row["observed_ratio_range"][1] > high]
+                attempt["failed_cases"] = failed
+                save()
+                if not failed:
+                    directory = output / "ab"
+                    result = probe(*ab_input, directory, core, lock_held=True)
+                    report.update(status=result["status"], measurement_cpu=core, ab_report=str(directory / "report.json"))
+                    break
+            else:
+                report["status"] = "aa_gate_failed"
+    except (OSError, TimeoutError) as error:
+        report.update(status="failed", error=str(error))
+    finally:
+        save()
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("job", type=Path)
     parser.add_argument("--job-sha256", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--cpu", type=int, required=True)
+    parser.add_argument("--comparison-job", type=Path)
+    parser.add_argument("--comparison-job-sha256")
+    parser.add_argument("--aa-recovery-cpu", type=int)
     args = parser.parse_args()
     if not args.job.is_absolute() or not args.output.is_absolute():
         parser.error("job and output must be absolute paths")
-    report = probe(args.job, args.job_sha256, args.output, args.cpu)
+    if args.comparison_job is not None:
+        if not args.comparison_job.is_absolute() or not args.comparison_job_sha256:
+            parser.error("comparison requires an absolute job path and its SHA-256")
+        try:
+            report = compare((args.job, args.job_sha256), (args.comparison_job, args.comparison_job_sha256),
+                             args.output, args.cpu, args.aa_recovery_cpu)
+        except (OSError, ValueError) as error:
+            parser.exit(1, f"comparison failed: {error}\n")
+    else:
+        if args.comparison_job_sha256 is not None or args.aa_recovery_cpu is not None:
+            parser.error("comparison options require --comparison-job")
+        report = probe(args.job, args.job_sha256, args.output, args.cpu)
     print(json.dumps(dict(status=report["status"], accepted=False, report=str(args.output / "report.json"))))
     return 0 if report["status"] == "focused_panel_complete_not_accepted" else 1
 

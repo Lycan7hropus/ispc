@@ -220,6 +220,26 @@ def t0(task, task_dir, out_dir, result):
 
 
 # ---------------------------------------------------------- T1 / full -----
+def recovery_cpu(primary):
+    override = os.environ.get('BENCH_AA_RECOVERY_CPU')
+    if override is not None:
+        return int(override)
+    topology = Path('/sys/devices/system/cpu')
+
+    def physical_core(cpu):
+        path = topology / f'cpu{cpu}/topology/thread_siblings_list'
+        return path.read_text().strip() if path.is_file() else None
+
+    primary_core = physical_core(primary)
+    if primary_core is None:
+        return None
+    for cpu in sorted(os.sched_getaffinity(0), key=lambda cpu: (cpu <= primary, cpu)):
+        core = physical_core(cpu)
+        if core and core != primary_core:
+            return cpu
+    return None
+
+
 def evaluate_tier(task, task_dir, out_dir, result):
     patch = find_one(task_dir, 'candidate', ('.patch', '.diff'))
     if patch is None:
@@ -248,6 +268,10 @@ def evaluate_tier(task, task_dir, out_dir, result):
     elif policy.get('protocol') == 'paired':
         for key in ('protocol', 'pairs', 'layout_pad'):  # paired timing needs a packet; shuffle keeps run.py
             policy.pop(key)
+    if policy.get('protocol') == 'paired':
+        alternate = recovery_cpu(CPU)
+        if alternate is not None:
+            policy['aa_recovery_cpu'] = alternate
     raw = out_dir / 'raw'
     raw.mkdir(parents=True, exist_ok=True)
     request = dict(hypothesis=task.get('notes') or f"{task['builtin']} candidate from {task_dir.name}",
@@ -287,6 +311,8 @@ def evaluate_tier(task, task_dir, out_dir, result):
         if 'aa_gate' in gate:
             result['aa_control'] = 'pass' if gate['aa_gate']['passed'] else 'fail'
             result['aa_gate'] = gate['aa_gate']
+            result['measurement_cpu'] = gate['measurement_cpu']
+            result['aa_attempts'] = discovery['aa_attempts']
             result['aa_cases'] = [dict(case=case, arm=arm, trimmed_mean_ratio=s['trimmed_mean_ratio'], ci95=s['ci95'])
                                   for arm in ('aa', 'layout') for case, s in sorted(gate.get(f'{arm}_arm', {}).items())]
             result['layout_control'] = report.get('layout_control')
