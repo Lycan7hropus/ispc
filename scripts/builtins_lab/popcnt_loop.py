@@ -15,11 +15,14 @@ import subprocess
 import sys
 import time
 
+import campaign_webhook
 import dispatch_agy
+import evaluate
 import isa_docs
 import isa_lookup
 import mca as mca_tool
 import popcnt_candidates as variants
+import render_popcnt_patch
 import run as runner
 import screen
 
@@ -49,7 +52,11 @@ class AwaitingAgent(RuntimeError):
     """A frozen proposal request waits for an external (OpenBot) agent; resume after it answers."""
 
 
-TERMINAL = {"converged", "round_limit", "budget", "agent_failure", "exhausted"}
+class AgentTimeout(TimeoutError):
+    """The proposal stage reached its frozen deadline."""
+
+
+TERMINAL = {"converged", "round_limit", "budget", "agent_failure", "agent_timeout", "exhausted"}
 
 
 def backend(plan):
@@ -89,11 +96,17 @@ def pins(plan):
              LAB / screen.FIXTURES[FIXTURE]["harness"], Path(plan["compiler"]), Path(plan["objcopy"])]
     if backend(plan) == "agy":
         paths.append(Path(plan["agy"]))
+    if backend(plan) == "openbot-webhook":
+        paths.append(Path(campaign_webhook.__file__).resolve())
     if "analysis" in plan:
         # Advisory analysis tools are pinned only for plans that use them (old plans keep old pins).
         paths += [Path(plan["analysis"]["llvm_mca"]), Path(plan["analysis"]["objdump"]),
                   Path(isa_lookup.__file__).resolve(), Path(mca_tool.__file__).resolve(),
                   Path(isa_docs.__file__).resolve()]
+    if "t1" in plan:
+        clang = Path(plan["t1"]["policy"]["llvm"]) / "clang++"
+        paths += [LAB / name for name in evaluate.TOOLS]
+        paths += [Path(render_popcnt_patch.__file__).resolve(), clang]
     return {str(path): runner.sha256(path) for path in paths}
 
 
@@ -104,9 +117,15 @@ ANALYSIS_CPU = "rocketlake"
 _INDEXES = {}
 
 
-def analysis_settings():
-    """Default plan["analysis"] when uops.info data, llvm-mca and llvm-objdump are installed."""
+def analysis_settings(compiler=None):
+    """Use the campaign compiler's analysis tools when available."""
     xml, llvm_mca, objdump = isa_lookup.DEFAULT_XML, Path(mca_tool.DEFAULT_MCA), Path(mca_tool.DEFAULT_OBJDUMP)
+    if compiler:
+        directory = Path(compiler).parent
+        sibling_mca = directory / "llvm-mca"
+        sibling_objdump = directory / "llvm-objdump"
+        if sibling_mca.is_file() and sibling_objdump.is_file():
+            llvm_mca, objdump = sibling_mca, sibling_objdump
     if not (xml.is_file() and llvm_mca.is_file() and objdump.is_file()):
         return None
     settings = dict(advisory=True, uarch=ANALYSIS_UARCH, mca_cpu=ANALYSIS_CPU, mca_iterations=100,
@@ -327,6 +346,10 @@ def init_plan(directory, args):
             raise ValueError("research notes too large")
         research = args.research.read_text()
     compiler = executable(args.cxx)
+    sibling_objcopy = Path(compiler).with_name("llvm-objcopy")
+    objcopy = getattr(args, "objcopy", None)
+    if not objcopy:
+        objcopy = str(sibling_objcopy) if sibling_objcopy.is_file() else "llvm-objcopy-20"
     cpu_model = next((line.partition(":")[2].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
                       if line.partition(":")[0].strip() == "model name"), "unknown")
     version = subprocess.check_output([compiler, "--version"], text=True, timeout=10)
@@ -335,7 +358,7 @@ def init_plan(directory, args):
                 round_limit=args.rounds, variants_per_round=args.variants,
                 compiler=compiler, backend=args.backend,
                 agy=executable("agy") if args.backend == "agy" else None,
-                objcopy=executable("llvm-objcopy-20"),
+                objcopy=executable(objcopy),
                 host=dict(cpu_model=cpu_model, compiler_version=compiler_version),
                 research=research, seed=variants.seed(),
                 screen=dict(cpu=args.cpu, pairs=screen.DEFAULT_PAIRS, groups=32,
@@ -343,10 +366,18 @@ def init_plan(directory, args):
                 policy=dict(min_gain=MIN_GAIN, aa_cap=AA_CAP, regression_cap=REGRESSION_CAP,
                             primary=PRIMARY, patience=args.patience, screen_timeout=300, agent_timeout=360))
     if not getattr(args, "no_analysis", None):
-        settings = analysis_settings()
+        settings = analysis_settings(compiler)
         if settings is not None:
             settings["ops"] = op_table(settings)
             plan["analysis"] = settings
+    if args.backend == "openbot-webhook":
+        plan["webhooks"] = {"proposal": args.proposal_webhook, "campaign": args.campaign_webhook}
+    if getattr(args, "t1_policy", None):
+        policy = read_json(args.t1_policy, MAX_INPUT)
+        evaluate.validate_policy(policy)
+        if policy.get("type") != "int64" or not policy.get("official_popcnt"):
+            raise ValueError("automatic T1 needs the paired AVX2 int64 POPCNT policy with the official gate")
+        plan["t1"] = dict(policy=policy, budget=args.t1_budget or 3600)
     plan["pins"] = pins(plan)
     if args.continue_from:
         plan["seed"], plan["seed_emission"], plan["archives"] = load_archive(args.continue_from.resolve(), plan)
@@ -439,7 +470,7 @@ def analysis_prompt(plan):
     if "analysis" not in plan:
         return ""
     analysis = plan["analysis"]
-    prefix = "wsl -d Ubuntu-24.04 -- " if backend(plan) == "openbot" else ""
+    prefix = "wsl -d Ubuntu-24.04 -- " if backend(plan) != "agy" else ""
     lookup, docs = LAB / "isa_lookup.py", LAB / "isa_docs.py"
     return (
         f"Microarchitecture data for {analysis['uarch']} (advisory; only the controller's measurements decide) "
@@ -461,7 +492,7 @@ def analysis_prompt(plan):
 
 def backend_task(directory, plan):
     task = directory / "task.txt"
-    if backend(plan) == "openbot":
+    if backend(plan) != "agy":
         packet = f"Read {directory / 'scratch' / 'feedback.json'} first"
         destination = f"Write only {directory / 'agent' / 'proposals.json'}"
         memory = ("You may keep context from earlier rounds, but this packet is authoritative for what "
@@ -511,6 +542,130 @@ def verify_feedback(directory, plan, incumbent, history):
     return marker
 
 
+def emit_webhook(receipt, plan, event_type, data, url, secret, timeout):
+    event = dict(type=event_type, data=data)
+    delivery = "ispc-" + digest([str(receipt), plan["deadline"], event])
+    if receipt.exists():
+        previous = read_json(receipt, MAX_INPUT)
+        if previous.get("delivery") != delivery:
+            raise ValueError("archived webhook delivery differs from the frozen event")
+        if previous.get("status") in (200, 202):
+            return
+    else:
+        write_json(receipt, {"delivery": delivery, "status": "pending"})
+    # A resumed attempt reuses the same delivery ID and bytes. Signal deduplicates on the host.
+    status = campaign_webhook.post(url, event, delivery, secret, min(10, timeout))
+    write_json(receipt, {"delivery": delivery, "status": status})
+
+
+def read_proposals(proposals):
+    if proposals.is_symlink() or (proposals.exists() and not proposals.is_file()):
+        raise ValueError("agent proposals must be a regular file")
+    if not proposals.exists():
+        return None
+    with proposals.open("rb") as source:
+        raw = source.read(MAX_INPUT + 1)
+    if len(raw) > MAX_INPUT:
+        raise ValueError("agent proposals exceed the maximum input size")
+    try:
+        return json.loads(raw), hashlib.sha256(raw).hexdigest()
+    except RecursionError as error:
+        raise ValueError("agent proposals are nested too deeply") from error
+
+
+def wait_for_webhook_proposals(request, marker, data, plan):
+    deadline = min(plan["deadline"], marker["requested_at"] + plan["policy"]["agent_timeout"])
+    proposals = Path(data["proposals"])
+    dispatched = False
+    while True:
+        now = time.time()
+        if now >= plan["deadline"]:
+            raise DeadlineExceeded("campaign deadline reached while waiting for a proposal")
+        if now >= deadline:
+            raise AgentTimeout(f"agent proposal deadline reached for {request}")
+        try:
+            result = read_proposals(proposals)
+        except json.JSONDecodeError:
+            # An external agent may still be writing the file.
+            time.sleep(max(0, min(1, deadline - time.time())))
+            continue
+        if result is not None:
+            return result
+        if not dispatched:
+            emit_webhook(request.with_name("proposal-delivery.json"), plan, "ispc_proposal_round",
+                         data, plan["webhooks"]["proposal"], campaign_webhook.PROPOSAL_SECRET,
+                         max(0.001, deadline - time.time()))
+            dispatched = True
+        time.sleep(max(0, min(1, deadline - time.time())))
+
+
+def advance_t1(directory, plan, state):
+    """Run the existing compiled-caller evaluator for a promoted T0 graph."""
+    if ("t1" not in plan or state["incumbent"] == "seed"
+            or state["status"] not in {"converged", "round_limit", "budget", "exhausted"}):
+        return None
+
+    config = plan["t1"]
+    root = directory / "t1"
+    root.mkdir(exist_ok=True)
+    receipt = root / "started.json"
+    report = root / "evaluation" / "evaluation.json"
+    request = root / "render" / "request.json"
+    policy_path = root / "policy.json"
+    patch = request.with_name("candidate.patch")
+    if receipt.exists():
+        saved = read_json(receipt, MAX_INPUT)
+        if (saved.get("incumbent") != state["incumbent"] or not request.is_file()
+                or saved.get("request_sha256") != runner.sha256(request)
+                or saved.get("patch_sha256") != runner.sha256(patch)):
+            raise ValueError("automatic T1 inputs changed")
+        if not report.is_file() or not read_json(report).get("source_restored"):
+            raise InterruptedStage(f"automatic T1 was started without a completed report: {root}")
+    else:
+        program = read_json(candidate_paths(directory, state["incumbent"]) / "program.json", MAX_INPUT)
+        if digest(program) != state["incumbent"]:
+            raise ValueError("automatic T1 program differs from the promoted graph")
+        write_json(policy_path, config["policy"])
+        if request.is_file():
+            if (read_json(request.with_name("program.json"), MAX_INPUT) != program
+                    or read_json(request, MAX_INPUT).get("patch") != str(patch)):
+                raise ValueError("automatic T1 rendered inputs changed")
+        else:
+            request = render_popcnt_patch.prepare(program, config["policy"], request.parent)
+        write_json(receipt, dict(incumbent=state["incumbent"], request_sha256=runner.sha256(request),
+                                 patch_sha256=runner.sha256(patch)))
+        try:
+            runner.execute([sys.executable, str(LAB / "evaluate.py"), str(request), "--policy",
+                            str(policy_path), "--worker", "bench", "--output", str(report.parent)],
+                           root / "evaluator.log", config["budget"])
+        except subprocess.CalledProcessError as error:
+            if error.returncode != 2 or not report.is_file():
+                raise InterruptedStage(f"automatic T1 did not finish; see {root / 'evaluator.log'}") from error
+
+    result = read_json(report)
+    if result["policy"] != config["policy"] or result["request"] != read_json(request, MAX_INPUT):
+        raise ValueError("automatic T1 report differs from the frozen inputs")
+    if not result.get("source_restored"):
+        raise InterruptedStage(f"automatic T1 worker restoration is unverified: {root}")
+    if result["patch_sha256"] != runner.sha256(patch):
+        raise ValueError("automatic T1 report patch hash changed")
+    return dict(status=result["status"], report=str(report))
+
+
+def notify_completion(directory, plan, state, t1=None):
+    url = plan.get("webhooks", {}).get("campaign")
+    if url and state["status"] in TERMINAL:
+        data = dict(campaign=str(directory), state=str(directory / "state.json"),
+                    status=state["status"], incumbent=state["incumbent"])
+        handoff = directory / "t1-handoff.json"
+        if handoff.is_file():
+            data["t1_handoff"] = str(handoff)
+        if t1:
+            data["t1"] = t1
+        emit_webhook(directory / "completion-delivery.json", plan, "ispc_campaign_event", data,
+                     url, campaign_webhook.CAMPAIGN_SECRET, 10)
+
+
 def propose_openbot(directory, plan, incumbent, history):
     """Freeze a request for a persistent OpenBot agent, then consume its answer on resume."""
     output, evidence = directory / "agent", directory / "agent-evidence"
@@ -525,19 +680,25 @@ def propose_openbot(directory, plan, incumbent, history):
         remaining(plan, 1)
         write_json(marker, {"task_sha256": runner.sha256(task), "feedback_sha256": runner.sha256(feedback),
                             "backend": "openbot", "requested_at": time.time()})
-        write_json(request, dict(round=history[-1]["round"], task=str(task), feedback=str(feedback),
-                                 proposals=str(output / "proposals.json")))
     frozen = verify_feedback(directory, plan, incumbent, history)
     proposals = output / "proposals.json"
-    if proposals.is_symlink() or (proposals.exists() and not proposals.is_file()):
-        raise ValueError("agent proposals must be a regular file")
-    if not proposals.exists():
-        raise AwaitingAgent(f"awaiting_agent {request}")
-    try:
-        content = read_json(proposals, MAX_INPUT)
-    except json.JSONDecodeError as error:
-        raise AwaitingAgent(f"awaiting_agent {request}: proposals.json is not valid JSON ({error})") from error
-    sha = runner.sha256(proposals)
+    data = dict(round=history[-1]["round"], task=str(directory / "task.txt"),
+                feedback=str(directory / "scratch" / "feedback.json"), proposals=str(proposals))
+    if request.exists():
+        if read_json(request, MAX_INPUT) != data:
+            raise ValueError("archived proposal request differs from the frozen task")
+    else:
+        write_json(request, data)
+    if backend(plan) == "openbot-webhook":
+        content, sha = wait_for_webhook_proposals(request, frozen, data, plan)
+    else:
+        try:
+            result = read_proposals(proposals)
+        except json.JSONDecodeError as error:
+            raise AwaitingAgent(f"awaiting_agent {request}: proposals.json is not valid JSON ({error})") from error
+        if result is None:
+            raise AwaitingAgent(f"awaiting_agent {request}")
+        content, sha = result
     receipt = evidence / "dispatch.json"
     if receipt.exists():
         if read_json(receipt, MAX_INPUT).get("proposals_sha256") != sha:
@@ -550,7 +711,7 @@ def propose_openbot(directory, plan, incumbent, history):
 
 
 def propose(directory, plan, incumbent, history):
-    if backend(plan) == "openbot":
+    if backend(plan) != "agy":
         return propose_openbot(directory, plan, incumbent, history)
     output, evidence = directory / "agent", directory / "agent-evidence"
     marker = directory / "dispatch-started.json"
@@ -821,7 +982,13 @@ def verify_history(directory, state, plan):
         round_dir = directory / f"round-{index:02d}"
         if (round_dir / "dispatch-started.json").is_file():
             incumbent = read_json(candidate_paths(directory, expected_incumbent) / "program.json")
-            verify_feedback(round_dir, plan, incumbent, state["rounds"][:index])
+            frozen = verify_feedback(round_dir, plan, incumbent, state["rounds"][:index])
+            if backend(plan) == "openbot-webhook" and row.get("admitted"):
+                receipt = read_json(round_dir / "agent-evidence" / "dispatch.json", MAX_INPUT)
+                result = read_proposals(round_dir / "agent" / "proposals.json")
+                if (result is None or result[1] != receipt.get("proposals_sha256")
+                        or frozen["task_sha256"] != receipt.get("task_sha256")):
+                    raise ValueError("archived webhook proposals changed")
         for item in row["variants"]:
             if "id" not in item:
                 continue
@@ -965,6 +1132,10 @@ def run_campaign(directory, plan, state):
             except DeadlineExceeded:
                 stop_budget()
                 return
+            except AgentTimeout as error:
+                row.update(outcome="agent_timeout", reason=str(error))
+                stop("agent_timeout")
+                return
             except ValueError as error:
                 row.update(outcome="agent_failure", reason=str(error))
                 stop("agent_failure")
@@ -999,14 +1170,19 @@ def main(argv=None):
     parser.add_argument("output", type=Path, help="new (or existing to resume) directory outside this checkout")
     parser.add_argument("--cpu", type=int)
     parser.add_argument("--cxx")
+    parser.add_argument("--objcopy", help="ELF section reader; defaults to the compiler sibling if available")
     parser.add_argument("--rounds", type=int)
     parser.add_argument("--variants", type=int)
     parser.add_argument("--budget", type=int, help="wall-clock seconds, including interruptions")
     parser.add_argument("--patience", type=int, help="rounds without promotion before stopping (0 disables)")
     parser.add_argument("--research", type=Path, help="public research notes to include in the frozen agent task")
     parser.add_argument("--continue-from", type=Path, help="inherit a terminal campaign's incumbent and attempts")
-    parser.add_argument("--backend", choices=("agy", "openbot"),
-                        help="agy runs the CLI per round; openbot pauses (exit 3) for a persistent OpenBot agent")
+    parser.add_argument("--backend", choices=("agy", "openbot", "openbot-webhook"),
+                        help="proposal transport: AGY CLI, manual OpenBot, or automatic OpenBot webhook")
+    parser.add_argument("--proposal-webhook", help="OpenBot proposal routine URL for a new webhook campaign")
+    parser.add_argument("--campaign-webhook", help="optional OpenBot completion routine URL")
+    parser.add_argument("--t1-policy", type=Path, help="run the existing T1 and official gates for a promoted candidate")
+    parser.add_argument("--t1-budget", type=int, help="separate T1 wall-clock budget in seconds (default 3600)")
     parser.add_argument("--no-analysis", action="store_true", default=None,
                         help="do not add advisory uops.info/llvm-mca analysis to a new plan")
     args = parser.parse_args(argv)
@@ -1018,10 +1194,12 @@ def main(argv=None):
         with (directory / "controller.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             plan_path, state_path = directory / "plan.json", directory / "state.json"
-            options = dict(cpu=args.cpu, cxx=args.cxx, rounds=args.rounds,
+            options = dict(cpu=args.cpu, cxx=args.cxx, objcopy=args.objcopy, rounds=args.rounds,
                            variants=args.variants, budget=args.budget, patience=args.patience,
                            research=args.research, continue_from=args.continue_from, backend=args.backend,
-                           no_analysis=args.no_analysis)
+                           no_analysis=args.no_analysis, proposal_webhook=args.proposal_webhook,
+                           campaign_webhook=args.campaign_webhook, t1_policy=args.t1_policy,
+                           t1_budget=args.t1_budget)
             if plan_path.exists():
                 if any(value is not None for value in options.values()):
                     raise ValueError("resume with the output path alone; campaign inputs are frozen")
@@ -1039,6 +1217,18 @@ def main(argv=None):
                     raise ValueError("patience must be 0..8 rounds")
                 if args.cpu not in os.sched_getaffinity(0):
                     raise ValueError("selected benchmark CPU is unavailable")
+                if args.backend == "openbot-webhook":
+                    if not args.proposal_webhook:
+                        raise ValueError("openbot-webhook requires --proposal-webhook")
+                    campaign_webhook.validate_url(args.proposal_webhook)
+                    campaign_webhook.require_secret(campaign_webhook.PROPOSAL_SECRET)
+                    if args.campaign_webhook:
+                        campaign_webhook.validate_url(args.campaign_webhook)
+                        campaign_webhook.require_secret(campaign_webhook.CAMPAIGN_SECRET)
+                elif args.proposal_webhook or args.campaign_webhook:
+                    raise ValueError("webhook URLs require --backend openbot-webhook")
+                if args.t1_budget is not None and (not args.t1_policy or not 60 <= args.t1_budget <= 21600):
+                    raise ValueError("--t1-budget requires --t1-policy and must be 60..21600 seconds")
                 plan = init_plan(directory, args)
             state = read_json(state_path) if state_path.exists() else new_state(plan)
             if state["plan_sha"] != digest(plan) or plan.get("pins") != pins(plan):
@@ -1048,12 +1238,18 @@ def main(argv=None):
             verify_history(directory, state, plan)
             write_json(state_path, state)
             run_campaign(directory, plan, state)
+            t1 = advance_t1(directory, plan, state)
+            notify_completion(directory, plan, state, t1)
             print(state["status"])
+            if t1:
+                print("t1 " + t1["status"])
+                return 0 if t1["status"] in {"confirmed_for_review", "no_material_improvement"} else 2
             return 0 if state["status"] in {"converged", "round_limit", "budget", "exhausted"} else 2
     except AwaitingAgent as waiting:
         print(str(waiting))
         return 3
-    except (OSError, KeyError, TypeError, ValueError, InterruptedStage, subprocess.SubprocessError) as error:
+    except (OSError, KeyError, TypeError, ValueError, InterruptedStage, subprocess.SubprocessError,
+            campaign_webhook.DeliveryError) as error:
         print(str(error), file=sys.stderr)
         return 2
 

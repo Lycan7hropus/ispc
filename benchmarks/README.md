@@ -486,14 +486,55 @@ is frozen before measurements, with exact source, compiler and tool hashes.
 A promoted T0 kernel is an experimental incumbent and still requires a real
 ISPC patch and compiled-caller verification. The output "t1-handoff.json"
 identifies the selected graph and evidence for the paired POPCNT packet.
-Submit the matching reviewed ISPC patch to the POPCNT T1 evaluator.
-The T0 loop records the handoff and does not generate a compiler patch.
+For the AVX2 int64 lane, pass `--t1-policy /absolute/policy.json`
+when starting a new campaign to render the winning graph into a scoped ISPC
+patch and run the existing paired evaluator, including the official benchmark
+gate. The policy must enable `official_popcnt`. The compiled caller stage has
+its own `--t1-budget` (3600 seconds by default). It uses the evaluator's
+independent oracle and gates, and retains the patch, report and raw measurements
+under `t1/`. A completed report is reused on resume. A started evaluation
+without a completed report is left for inspection.
+
+For manual review of the mechanically generated patch, use
+`scripts/builtins_lab/render_popcnt_patch.py PROGRAM.json --policy POLICY.json
+--output NEW_DIR`. It writes a scoped patch and a request for `evaluate.py`.
+Use the evaluator result to decide whether to keep the patch.
+
+### Automatic proposal dispatch
+
+Use `--backend openbot-webhook --proposal-webhook ROUTE` when running a new
+campaign against the OpenBot proposal routine. The routine must accept
+`ispc_proposal_round` and use the provided paths to read the frozen task and
+feedback, then atomically write the requested `proposals.json`. Only the
+round number and paths go through the webhook. Set `ISPC_LAB_PROPOSAL_WEBHOOK_SECRET_FILE` to the signing secret file
+provided by the local secret store.
+
+The controller waits for proposals within the frozen agent and campaign
+deadlines, then runs the existing validation and timing stages. It sends
+the next request only after recording the round verdict. A missing proposal
+ends the run as `agent_timeout`. If the HTTP acknowledgement is lost, resume
+with the output path alone. The controller retains and reuses the original
+delivery ID so OpenBot cannot start a second run for that request.
+
+An optional `--campaign-webhook ROUTE` sends the terminal status and evidence
+paths once to a routine accepting `ispc_campaign_event`, using
+`ISPC_LAB_CAMPAIGN_WEBHOOK_SECRET_FILE`. The completion event includes the T1 report path when automatic T1 was enabled and ran. See the
+[OpenBot webhook contract](https://github.com/made-to-fit-ai/OpenBot/blob/main/docs/webhooks.md).
+
+### Repeatable POPCNT codegen comparison
+
+Run `scripts/builtins_lab/audit_popcnt_codegen.py` with repeated
+`--compiler NAME=/path/to/ispc`, `--target` and `--function` flags. Give it a
+self-contained `--source probe.ispc` and a new `--output` directory. It freezes
+the probe, retains LLVM IR and assembly, and writes per-caller instruction
+counts and deltas against the first compiler in `audit.json`. Use the timing
+evaluator for performance decisions.
 
 ### Advisory microarchitecture data (uops.info, llvm-mca, manuals)
 
 New POPCNT campaigns record `plan["analysis"]` (uarch RKL, `-mcpu=rocketlake`, the uops.info
-XML SHA-256, llvm-mca and llvm-objdump paths) when /home/zwo7a/isa-data/uops.info and LLVM 20
-are installed. Pass `--no-analysis` on the first invocation to omit it. The tools and the three
+XML SHA-256, llvm-mca and llvm-objdump paths) when the dataset and LLVM tools
+are available. The runner prefers the selected compiler's LLVM tools and falls back to LLVM 20. Pass `--no-analysis` on the first invocation to omit it. The tools and the three
 scripts below are pinned only in plans that have this field. Existing plans produce the same
 pins, feedback packets, task text and history checks as before. The analysis is advisory:
 it never changes a gate, threshold, budget or timing protocol, and a failure is recorded as

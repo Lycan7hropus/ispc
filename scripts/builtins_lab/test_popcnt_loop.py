@@ -295,6 +295,118 @@ class LoopTests(unittest.TestCase):
         self.plan["policy"].update(patience=0)
         self.state = loop.new_state(self.plan)
 
+    def webhook_plan(self):
+        self.openbot_plan()
+        self.plan["policy"]["agent_timeout"] = 30
+        self.plan.update(backend="openbot-webhook", webhooks={
+            "proposal": "https://signal.openbot.run/v1/webhooks/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            "campaign": "https://signal.openbot.run/v1/webhooks/bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+        })
+        self.state = loop.new_state(self.plan)
+
+    def test_webhook_drives_rounds_and_sends_completion_once(self):
+        self.webhook_plan()
+        program = alternate()
+        observed = []
+
+        def post(url, event, delivery, secret, timeout):
+            observed.append((url, event, delivery, secret))
+            if event["type"] == "ispc_proposal_round":
+                data = event["data"]
+                self.assertEqual(set(data), {"round", "task", "feedback", "proposals"})
+                answer = {"variants": [proposal(program)] if data["round"] == 1 else []}
+                loop.write_json(Path(data["proposals"]), answer)
+            return 202
+
+        with (patch.object(loop, "kernel_binary", side_effect=self.make_binary),
+              patch.object(loop, "screen_trial", side_effect=self.fake_screen),
+              patch.object(loop.time, "sleep"),
+              patch.object(loop.campaign_webhook, "post", side_effect=post)):
+            loop.run_campaign(self.path, self.plan, self.state)
+            loop.notify_completion(self.path, self.plan, self.state)
+            loop.notify_completion(self.path, self.plan, self.state)
+        self.assertEqual(self.state["status"], "exhausted")
+        self.assertEqual([event["type"] for _, event, _, _ in observed],
+                         ["ispc_proposal_round", "ispc_proposal_round", "ispc_campaign_event"])
+        self.assertEqual(len({delivery for _, _, delivery, _ in observed}), 3)
+        self.assertEqual(observed[2][1]["data"]["t1_handoff"], str(self.path / "t1-handoff.json"))
+        self.assertEqual(observed[0][3], loop.campaign_webhook.PROPOSAL_SECRET)
+        self.assertEqual(observed[2][3], loop.campaign_webhook.CAMPAIGN_SECRET)
+        packet = loop.read_json(self.path / "round-02" / "scratch" / "feedback.json")
+        self.assertEqual(packet["incumbent"]["program"], program)
+
+    def test_uncertain_webhook_delivery_reuses_the_id_on_resume(self):
+        self.webhook_plan()
+        called = []
+
+        def post(url, event, delivery, secret, timeout):
+            called.append((url, event, delivery))
+            if len(called) == 1:
+                raise loop.campaign_webhook.DeliveryError("acknowledgement unavailable")
+            loop.write_json(Path(event["data"]["proposals"]), {"variants": []})
+            return 200
+
+        with (patch.object(loop, "kernel_binary", side_effect=self.make_binary),
+              patch.object(loop.time, "sleep"),
+              patch.object(loop.campaign_webhook, "post", side_effect=post)):
+            with self.assertRaises(loop.campaign_webhook.DeliveryError):
+                loop.run_campaign(self.path, self.plan, self.state)
+            checkpoint = loop.read_json(self.path / "state.json")
+            loop.verify_history(self.path, checkpoint, self.plan)
+            loop.run_campaign(self.path, self.plan, checkpoint)
+        self.assertEqual(called[0], called[1])
+        self.assertEqual(checkpoint["status"], "exhausted")
+        receipt = loop.read_json(self.path / "round-01" / "proposal-delivery.json")
+        self.assertEqual(receipt["status"], 200)
+
+    def test_webhook_timeout_stops_without_dispatching_another_round(self):
+        self.webhook_plan()
+        self.plan["policy"]["agent_timeout"] = 0
+        with (patch.object(loop, "kernel_binary", side_effect=self.make_binary),
+              patch.object(loop.campaign_webhook, "post") as send):
+            loop.run_campaign(self.path, self.plan, self.state)
+        send.assert_not_called()
+        self.assertEqual(self.state["status"], "agent_timeout")
+        self.assertEqual(len(self.state["rounds"]), 1)
+
+    def test_promoted_graph_runs_compiled_evaluator_once(self):
+        chosen = alternate()
+        key = loop.digest(chosen)
+        self.state.update(status="round_limit", incumbent=key)
+        self.plan["t1"] = dict(policy={"sample": True}, budget=60)
+        candidate = self.path / "candidates" / key
+        candidate.mkdir(parents=True)
+        loop.write_json(candidate / "program.json", chosen)
+
+        def render(program, policy, output):
+            self.assertEqual(program, chosen)
+            self.assertEqual(policy, self.plan["t1"]["policy"])
+            output.mkdir()
+            patch_path = output / "candidate.patch"
+            patch_path.write_text("synthetic patch")
+            request = output / "request.json"
+            loop.write_json(request, dict(patch=str(patch_path)))
+            return request
+
+        def evaluate(command, log, budget):
+            request = loop.read_json(Path(command[2]))
+            result = Path(command[-1]) / "evaluation.json"
+            result.parent.mkdir()
+            loop.write_json(result, dict(status="confirmed_for_review", source_restored=True,
+                                         patch_sha256=loop.runner.sha256(Path(request["patch"])),
+                                         request=request, policy=self.plan["t1"]["policy"]))
+
+        with (patch.object(loop.render_popcnt_patch, "prepare", side_effect=render) as generator,
+              patch.object(loop.runner, "execute", side_effect=evaluate) as evaluator):
+            first = loop.advance_t1(self.path, self.plan, self.state)
+            self.assertEqual(first["status"], "confirmed_for_review")
+            self.assertEqual(loop.advance_t1(self.path, self.plan, self.state), first)
+            generator.assert_called_once()
+            evaluator.assert_called_once()
+            (self.path / "t1" / "render" / "candidate.patch").write_text("changed")
+            with self.assertRaisesRegex(ValueError, "automatic T1 inputs changed"):
+                loop.advance_t1(self.path, self.plan, self.state)
+
     def test_openbot_backend_pauses_resumes_and_feeds_results_back(self):
         self.openbot_plan()
         program = alternate()
