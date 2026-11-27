@@ -116,6 +116,7 @@ class PairedTests(unittest.TestCase):
         self.assertFalse(report['aa_gate']['passed'])
         self.assertNotIn('cases', report)
         self.assertEqual(list(out.glob('ab-*')), [])
+        self.assertEqual(list(out.glob('layout-*')), [])
 
     def test_layout_shift_raises_threshold_above_bound(self):
         base = self.fake('base', {})
@@ -174,6 +175,7 @@ class EvaluatorProtocolTests(unittest.TestCase):
                       jobs=1, timeout=10, packet='/p/packet.json', packet_sha256='0' * 64,
                       protocol='paired', pairs=80, layout_pad=48)
         evaluate.validate_policy(policy)
+        evaluate.validate_policy(dict(policy, official_popcnt=True))
         for change, message in ((dict(layout_pad=64), 'multiple of 64'), (dict(pairs=10), 'pairs'),
                                 (dict(protocol='other'), 'protocol')):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, message):

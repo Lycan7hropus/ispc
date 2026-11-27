@@ -57,6 +57,9 @@ def validate(job, thresholds):
         raise ValueError('timeout must be a positive integer')
     if job.get('metric', 'cpu_time') not in ('cpu_time', 'real_time'):
         raise ValueError('metric must be cpu_time or real_time')
+    if 'min_time' in job and (type(job['min_time']) not in (int, float)
+                              or not math.isfinite(job['min_time']) or not 0 < job['min_time'] <= 10):
+        raise ValueError('min_time must be positive and at most 10 seconds')
     cases = job.get('expected_cases')
     if not isinstance(cases, list) or not cases or len(set(cases)) != len(cases):
         raise ValueError('expected_cases must be a nonempty list of unique names')
@@ -96,6 +99,7 @@ def read_single(path, metric, expected):
 def run_arm(label, first, second, job, out):
     """Return {case: {'first': [s...], 'second': [s...]}} over job['pairs'] AB/BA pairs."""
     seconds = {case: dict(first=[], second=[]) for case in job['expected_cases']}
+    min_time = [f"--benchmark_min_time={job['min_time']}s"] if 'min_time' in job else []
     for index in range(job['pairs']):
         order = [('first', first), ('second', second)]
         if index % 2:
@@ -104,7 +108,7 @@ def run_arm(label, first, second, job, out):
             stem = out / f'{label}-{index:03d}-{role}'
             raw = stem.with_suffix('.json')
             runner.command([str(binary), '--benchmark_repetitions=1', '--benchmark_out_format=json',
-                            f'--benchmark_out={raw}', f"--benchmark_filter={job['filter']}"],
+                            f'--benchmark_out={raw}', f"--benchmark_filter={job['filter']}", *min_time],
                            stem.with_suffix('.log'), job['timeout'], job['cpu'])
             for case, value in read_single(raw, job.get('metric', 'cpu_time'), job['expected_cases']).items():
                 seconds[case][role].append(value)
@@ -157,24 +161,25 @@ def experiment(job, out, thresholds=None):
             for i, argv in enumerate(job['checks']):
                 runner.command(argv, out / f'check-{i}.log', job['timeout'], job['cpu'])
             if thresholds is None:
-                gate = {}
-                for arm, second in (('aa', job['baseline']), ('layout', job['layout_baseline'])):
-                    data = run_arm(arm, job['baseline'], second, job, out)
-                    gate[arm] = {case: summarize(data[case]) for case in job['expected_cases']}
-                    report[f'{arm}_arm'] = gate[arm]
-                    save()
-                failed = [case for case, s in gate['aa'].items()
+                data = run_arm('aa', job['baseline'], job['baseline'], job, out)
+                aa = {case: summarize(data[case]) for case in job['expected_cases']}
+                report['aa_arm'] = aa
+                failed = [case for case, s in aa.items()
                           if not (1 - job['min_gain'] <= s['ci95'][0] and s['ci95'][1] <= 1 + job['max_regression'])]
                 report['aa_gate'] = dict(passed=not failed, failed_cases=failed,
                                          bounds=[1 - job['min_gain'], 1 + job['max_regression']])
                 if failed:
                     report['status'] = 'aa_gate_failed'
                     return report
+                save()
+                data = run_arm('layout', job['baseline'], job['layout_baseline'], job, out)
+                layout = {case: summarize(data[case]) for case in job['expected_cases']}
+                report['layout_arm'] = layout
                 thresholds = {case: dict(
-                    gain=max(job['min_gain'], gate['aa'][case]['excursion'], gate['layout'][case]['excursion']),
-                    regression=max(job['max_regression'], gate['aa'][case]['excursion'],
-                                   gate['layout'][case]['excursion']))
+                    gain=max(job['min_gain'], aa[case]['excursion'], layout[case]['excursion']),
+                    regression=max(job['max_regression'], aa[case]['excursion'], layout[case]['excursion']))
                     for case in job['expected_cases']}
+                save()
             report['thresholds'] = thresholds
             data = run_arm('ab', job['baseline'], job['candidate'], job, out)
             rows = []

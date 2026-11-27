@@ -117,6 +117,36 @@ class RestorationTests(unittest.TestCase):
             self.assertEqual(report['status'], 'regression')
             self.assertEqual(measure.call_args_list, [mock.call(), mock.call(confirmation=True)])
 
+    def test_official_popcnt_runs_only_after_qualifying_t1_and_controls_final_decision(self):
+        gain = 'candidate_for_confirmation'
+        for discovery, confirmation, official_result, expected in (
+                ('regression', None, None, 'regression'),
+                (gain, 'no_material_improvement', None, 'no_material_improvement'),
+                (gain, gain, 'regression', 'regression'),
+                (gain, gain, gain, 'confirmed_for_review')):
+            with self.subTest(discovery=discovery, confirmation=confirmation, official=official_result), \
+                 tempfile.TemporaryDirectory() as directory:
+                out = Path(directory)
+                instance = evaluate.Evaluation.__new__(evaluate.Evaluation)
+                instance.out, instance.home, instance.build = out, out / 'worker', out / 'build'
+                instance.build.mkdir()
+                (instance.build / 'CMakeCache.txt').write_text('fixed config')
+                instance.originals = {}
+                instance.policy = dict(official_popcnt=True)
+                instance.report = dict(status='failed')
+                for label in ('baseline', 'candidate'):
+                    context = out / f'{label}-contexts'
+                    context.mkdir()
+                    (context / 'contexts.s').write_text(label)
+                with mock.patch.object(instance, 'prepare'), mock.patch.object(instance, 'fixtures'), \
+                     mock.patch.object(instance, 'build_candidate'), \
+                     mock.patch.object(instance, 'measure', side_effect=[discovery, confirmation]) as measure, \
+                     mock.patch.object(instance, 'measure_official', return_value=official_result) as final:
+                    report = instance.evaluate()
+                self.assertEqual(report['status'], expected)
+                self.assertEqual(measure.call_count, 2 if discovery == gain else 1)
+                self.assertEqual(final.call_count, 0 if official_result is None else 1)
+
     def test_identical_assembly_is_not_promoted_by_timing_noise(self):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory)

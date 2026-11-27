@@ -4,6 +4,7 @@
 
 from copy import deepcopy
 from pathlib import Path
+import sys
 import tempfile
 import time
 import unittest
@@ -102,6 +103,66 @@ class LoopTests(unittest.TestCase):
         result.write_text("{}")
         with self.assertRaisesRegex(ValueError, "recorded ab_sha changed"):
             self.verify_test_history(self.state)
+
+    def test_fresh_dispatches_receive_saved_feedback_and_completed_dispatch_is_reused(self):
+        program = alternate()
+        generated = {"variants": [proposal(program)]}
+        self.plan.update(round_limit=4, agy=sys.executable,
+                         screen={"cpu": 12}, host={"cpu_model": "Rocket Lake"},
+                         research="Frozen research")
+        self.plan["pins"] = {sys.executable: loop.runner.sha256(Path(sys.executable))}
+        self.plan["policy"].update(patience=0, agent_timeout=60)
+        self.state = loop.new_state(self.plan)
+        packets = []
+
+        def fake_transport(command, log_path, timeout, *, cwd, on_start):
+            self.assertIn("Read ../scratch/feedback.json first", command[-1])
+            packets.append(loop.read_json(cwd / "../scratch/feedback.json"))
+            loop.write_json(cwd / "proposals.json", generated)
+            log_path.write_text('{"event":"result","result":{"status":"SUCCESS"}}\n')
+
+        with (patch.object(loop, "kernel_binary", side_effect=self.make_binary),
+              patch.object(loop, "screen_trial", side_effect=self.fake_screen) as screen,
+              patch.object(loop.dispatch_agy.shutil, "which", return_value=sys.executable),
+              patch.object(loop.runner, "execute", side_effect=fake_transport) as execute):
+            loop.run_campaign(self.path, self.plan, self.state)
+            self.assertEqual(self.state["status"], "round_limit")
+            self.assertEqual(len(packets), 4)
+            self.assertEqual(screen.call_count, 2)
+            first, second, third, _ = packets
+            self.assertEqual(first["prior_rounds"], [])
+            self.assertEqual(second["incumbent"], dict(id=loop.digest(program), program=program))
+            self.assertEqual(second["research"], "Frozen research")
+            self.assertEqual(second["host"]["cpu_model"], "Rocket Lake")
+            previous = second["prior_rounds"][0]["variants"][0]
+            self.assertEqual(previous["program"], program)
+            self.assertEqual(previous["verdict"], "eligible")
+            self.assertEqual(set(previous["aa_cases"]), loop.CASES)
+            self.assertEqual(set(previous["cases"]), loop.CASES)
+            self.assertEqual(previous["cases"]["all_on"]["point"], 0.91)
+            self.assertEqual(previous["threshold"], 0.01)
+            self.assertEqual(third["prior_rounds"][1]["variants"][0]["verdict"], "duplicate")
+            self.assertEqual(loop.propose(self.path / "round-02", self.plan, program,
+                                          self.state["rounds"][:2]), generated)
+            self.assertEqual(execute.call_count, 4)
+        self.verify_test_history(self.state)
+        packet = self.path / "round-02" / "scratch" / "feedback.json"
+        packet.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "archived agent feedback"):
+            self.verify_test_history(self.state)
+
+    def test_resume_after_stopping_round_checkpoint_does_not_dispatch_again(self):
+        self.state["rounds"] = [
+            dict(round=index, incumbent="seed", variants=[], admitted=True, outcome="no_promotion")
+            for index in (1, 2)
+        ]
+        self.state["no_progress"] = 2
+        self.verify_test_history(self.state)
+        with (patch.object(loop, "kernel_binary") as build, patch.object(loop, "propose") as dispatch):
+            loop.run_campaign(self.path, self.plan, self.state)
+        self.assertEqual(self.state["status"], "converged")
+        build.assert_not_called()
+        dispatch.assert_not_called()
 
     def test_failed_aa_never_runs_ab_and_does_not_prove_convergence(self):
         self.plan["round_limit"] = 1

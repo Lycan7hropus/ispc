@@ -243,6 +243,8 @@ def evaluate_tier(task, task_dir, out_dir, result):
     if packet is not None:
         policy.update(packet=str(packet), packet_sha256=hashlib.sha256(packet.read_bytes()).hexdigest())
         result['notes'].append(f"T1 fixture packet {packet.relative_to(REPO)} (sha256 {policy['packet_sha256'][:12]})")
+        if task['builtin'] == 'popcnt':
+            policy.update(official_popcnt=True, protocol='paired', pairs=80, layout_pad=48)
     elif policy.get('protocol') == 'paired':
         for key in ('protocol', 'pairs', 'layout_pad'):  # paired timing needs a packet; shuffle keeps run.py
             policy.pop(key)
@@ -259,6 +261,8 @@ def evaluate_tier(task, task_dir, out_dir, result):
     status = report.get('status', 'failed')
     result['evaluator_status'] = status
     result['correct'] = status != 'failed' and code in (0, 2)
+    if 'official_popcnt' in report:
+        result['official_popcnt'] = report['official_popcnt']
     if report.get('error'):
         result['notes'].append('evaluator error: ' + report['error'])
     if status == 'no_material_improvement' and 'reason' in report:

@@ -22,14 +22,15 @@ import sys
 
 import run as runner
 import fixture_packet
+import official_popcnt
 import paired
 
 ALLOWED = ('builtins/target-avx2-i32x8.ll',)
 TOOLS = ('run.py', 'validate_shuffle.py', 'build_shuffle_bench.py', 'evaluate.py', 'fixture_packet.py',
-         'paired.py', 'screen.py')
+         'paired.py', 'screen.py', 'official_popcnt.py')
 POLICY_KEYS = {'repo', 'baseline_revision', 'llvm', 'cache', 'type', 'cpu',
                'runs', 'repetitions', 'min_gain', 'max_regression', 'jobs', 'timeout',
-               'packet', 'packet_sha256', 'protocol', 'pairs', 'layout_pad'}
+               'packet', 'packet_sha256', 'protocol', 'pairs', 'layout_pad', 'official_popcnt'}
 LIT_RESULT = re.compile(r'^(FAIL|XPASS|TIMEOUT|UNRESOLVED): ispc :: (\S+)', re.MULTILINE)
 # utils/lit prints 'Testing Time:' and then one count per non-empty status once every test has run.
 LIT_DONE = re.compile(r'^Testing Time: ', re.MULTILINE)
@@ -83,6 +84,9 @@ def validate_policy(policy):
             raise ValueError('packet_sha256 must pin the manifest')
         if policy.get('type') != 'int64':
             raise ValueError('initial fixture packet policy requires integer64')
+    if 'official_popcnt' in policy and (type(policy['official_popcnt']) is not bool
+                                        or (policy['official_popcnt'] and policy.get('protocol') != 'paired')):
+        raise ValueError('official_popcnt must be a boolean and requires paired T1 when enabled')
     if not re.fullmatch('[0-9a-f]{40}', policy.get('baseline_revision', '')):
         raise ValueError('baseline_revision must be a full commit SHA')
     if policy.get('type') not in ('int16', 'int64', 'double'):
@@ -186,6 +190,8 @@ class Evaluation:
         self.repo, self.llvm = Path(policy['repo']), Path(policy['llvm'])
         self.packet = (fixture_packet.load(policy['packet'], policy['packet_sha256'])
                        if 'packet' in policy else None)
+        if policy.get('official_popcnt') and self.packet['manifest']['name'] != 'popcnt_i64_avx2_v1':
+            raise ValueError('official_popcnt requires the AVX2 int64 POPCNT packet')
         self.patch = self.out / 'candidate.patch'
         shutil.copyfile(request['patch'], self.patch)
         allowed = self.packet['manifest']['allowed_paths'] if self.packet else ALLOWED
@@ -486,7 +492,30 @@ class Evaluation:
                                              symbols=len(deltas), binary_sha256=runner.sha256(binary))
         return binary
 
+    def measure_official(self):
+        directory = self.out / 'official-popcnt'
+        print('official-popcnt', flush=True)
+        self.report['official_popcnt'] = dict(status='running', report=str(directory / 'report.json'))
+        self.save()
+        try:
+            result = official_popcnt.evaluate(
+                self.source, self.build, self.llvm, self.home / 'baseline-ispc', self.out / 'candidate-ispc',
+                [self.oracle_binary(label) for label in ('baseline', 'candidate')], directory,
+                cpu=self.policy['cpu'], min_gain=self.policy['min_gain'],
+                max_regression=self.policy['max_regression'], timeout=self.policy['timeout'])
+        except Exception:
+            self.report['official_popcnt']['status'] = 'failed'
+            raise
+        self.report['official_popcnt'].update(
+            status=result['status'], aa_gate=result['aa_gate'],
+            cases=[{key: row[key] for key in ('name', 'status', 'control', 'trimmed_mean_ratio', 'ci95')}
+                   for row in result.get('cases', [])])
+        return result['status']
+
     def evaluate(self):
+        official = getattr(self, 'policy', {}).get('official_popcnt', False)
+        if official:
+            self.report['official_popcnt'] = dict(status='skipped', reason='requires a qualifying T1 confirmation')
         try:
             with worker_lock(self.home / 'worker.lock'):
                 try:
@@ -505,9 +534,9 @@ class Evaluation:
                         status = self.measure()
                         if status == 'candidate_for_confirmation':
                             status = self.measure(confirmation=True)
-                            self.report['status'] = ('confirmed_for_review' if status == 'candidate_for_confirmation' else status)
-                        else:
-                            self.report['status'] = status
+                            if status == 'candidate_for_confirmation' and official:
+                                status = self.measure_official()
+                        self.report['status'] = ('confirmed_for_review' if status == 'candidate_for_confirmation' else status)
                 finally:
                     # Only restore exact files owned by this dedicated worker.
                     # Retained candidate binaries and patches remain reviewable.
