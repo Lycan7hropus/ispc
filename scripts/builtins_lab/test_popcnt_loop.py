@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """Transition and admission checks for the POPCNT mining runner."""
 
+import argparse
 from copy import deepcopy
+import importlib.util
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
@@ -339,6 +342,186 @@ class LoopTests(unittest.TestCase):
         broken["rounds"][0]["variants"] = [dict(verdict="admission_rejected", reason="x")]
         with self.assertRaisesRegex(ValueError, "exhaustion"):
             loop.verify_history(self.path, broken, self.plan)
+
+
+BASE_REVISION = "9d895099"
+
+
+def original_loop(directory):
+    """popcnt_loop.py as it was before advisory analysis existed, for byte-identity checks."""
+    lab = Path(loop.__file__).resolve().parent
+    shown = subprocess.run(["git", "-C", str(lab), "show", f"{BASE_REVISION}:scripts/builtins_lab/popcnt_loop.py"],
+                           capture_output=True, text=True, timeout=30)
+    if shown.returncode:
+        raise unittest.SkipTest(f"base revision unavailable: {shown.stderr.strip()}")
+    Path(directory).mkdir(parents=True, exist_ok=True)
+    path = Path(directory) / "popcnt_loop_original.py"
+    path.write_text(shown.stdout)
+    spec = importlib.util.spec_from_file_location("popcnt_loop_original", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def fake_analysis(scale=1.0):
+    """The shape of mca.analyze() output for a kernel whose loops take scale x the seed's cycles."""
+    uops = [dict(text="vpsadbw ymm4, ymm4, ymm6", mnemonic="VPSADBW", form="YMM, YMM, YMM", found=True,
+                 measured=True, string="VPSADBW (YMM, YMM, YMM)", ports="1*p5", uops=1, tp_unrolled=1.0,
+                 tp_loop=1.0, latency=["REG1->REG0 3", "REG2->REG0 3"])] * 2
+    functions = {}
+    for symbol, cases in loop.mca_tool.FUNCTIONS.items():
+        cycles = 23.04 if symbol == "lab_popcnt_chain" else 5.5
+        functions[symbol] = dict(
+            cases=list(cases), block=dict(start="0x1150", end="0x11b5", instructions=22),
+            throughput=dict(cycles_per_iteration=round(cycles * scale, 3), block_rthroughput=4.0, ipc=4.0,
+                            uops_per_iteration=24.0, resource_pressure={"ICXPort5": 5.34},
+                            bottleneck={"resource_pressure_pct": 68.9, "ports_pct": {"ICXPort5": 68.9},
+                                        "critical_sequence": ["7. vpsadbw ## REGISTER dependency: %ymm6"]}),
+            latency=dict(dispatch_to_last_execute=round(22 * scale)), uops_info=uops)
+    return dict(schema=1, tool=dict(cpu="rocketlake", iterations=100), uarch="RKL", functions=functions)
+
+
+class AnalysisTests(unittest.TestCase):
+    """Advisory uops.info/llvm-mca data: present in new plans, absent (byte-identical) in old ones."""
+
+    setUp = LoopTests.setUp
+    make_binary = LoopTests.make_binary
+    fake_screen = LoopTests.fake_screen
+    verify_test_history = LoopTests.verify_test_history
+    openbot_plan = LoopTests.openbot_plan
+
+    def analysis_plan(self):
+        self.openbot_plan()
+        self.plan["analysis"] = dict(advisory=True, uarch="RKL", mca_cpu="rocketlake", mca_iterations=100,
+                                     uops_xml="/data/instructions.xml", uops_xml_sha256="a" * 64,
+                                     llvm_mca="/usr/bin/llvm-mca", objdump="/usr/bin/llvm-objdump",
+                                     ops=dict(method="static", uarch="RKL", ops={"sad8": {"string": "VPSADBW (YMM, YMM, YMM)"}}))
+        self.state = loop.new_state(self.plan)
+
+    def fake_analyze(self, directory, plan):
+        return fake_analysis(1.0 if directory.name == "seed" else 1.1)
+
+    def drive_two_rounds(self):
+        program = alternate()
+        with (patch.object(loop, "kernel_binary", side_effect=self.make_binary),
+              patch.object(loop, "screen_trial", side_effect=self.fake_screen) as screen):
+            with self.assertRaises(loop.AwaitingAgent):
+                loop.run_campaign(self.path, self.plan, self.state)
+            request = loop.read_json(self.path / "round-01" / "awaiting-agent.json")
+            loop.write_json(Path(request["proposals"]), {"variants": [proposal(program)]})
+            with self.assertRaises(loop.AwaitingAgent):
+                loop.run_campaign(self.path, self.plan, self.state)
+        self.assertEqual(screen.call_count, 2)
+        return program
+
+    def test_old_plan_packets_tasks_and_history_match_the_original_runner(self):
+        self.openbot_plan()
+        self.plan.update(compiler=sys.executable, objcopy=sys.executable)
+        with patch.object(loop, "analyze_binary", side_effect=AssertionError("old plan analysed")):
+            self.drive_two_rounds()
+        original = original_loop(self.path / "original")
+        self.assertNotIn("mca", self.state["rounds"][0]["variants"][0])
+        self.assertNotIn("incumbent_analysis", self.state["rounds"][0])
+        for index in (1, 2):
+            history = self.state["rounds"][:index]
+            incumbent = loop.read_json(loop.candidate_paths(self.path, history[-1]["incumbent"]) / "program.json")
+            packet = loop.feedback_packet(self.plan, incumbent, history)
+            self.assertEqual(packet, original.feedback_packet(self.plan, incumbent, history))
+            self.assertNotIn("isa", packet)
+            frozen = self.path / f"round-{index:02d}" / "scratch" / "feedback.json"
+            self.assertEqual(loop.read_json(frozen), packet)
+        for name in ("openbot", "agy"):
+            task_dir = self.path / ("task-" + name)
+            task_dir.mkdir()
+            plan = dict(self.plan, backend=name)
+            expected = original.backend_task(task_dir, plan).read_bytes()
+            self.assertEqual(loop.backend_task(task_dir, plan).read_bytes(), expected)
+            self.assertNotIn(b"uops.info", expected)
+        with patch.object(original, "verified_report", side_effect=lambda report, *_: report["measurements"]):
+            original.verify_history(self.path, self.state, self.plan)
+        self.verify_test_history(self.state)
+        pinned = loop.pins(self.plan)
+        self.assertFalse([path for path in pinned if Path(path).name in
+                          ("mca.py", "isa_lookup.py", "isa_docs.py", "llvm-mca", "llvm-objdump")])
+
+    def test_new_plan_records_predictions_and_feeds_isa_data_back(self):
+        self.analysis_plan()
+        with patch.object(loop, "analyze_binary", side_effect=self.fake_analyze):
+            self.drive_two_rounds()
+        first, second = self.state["rounds"]
+        incumbent = first["incumbent_analysis"]
+        self.assertEqual(incumbent["mca"]["functions"]["lab_popcnt_chain"]["cycles_per_iteration"], 23.04)
+        self.assertEqual(incumbent["mca"]["functions"]["lab_popcnt"]["port_pressure"], {"p5": 5.34})
+        self.assertEqual(incumbent["instructions"][0]["instruction"], "VPSADBW (YMM, YMM, YMM)")
+        self.assertEqual(incumbent["instructions"][0]["count"]["lab_popcnt"], 2)
+        trial = first["variants"][0]
+        self.assertEqual(trial["verdict"], "eligible")
+        self.assertAlmostEqual(trial["mca_prediction"]["cases"]["all_on"], 1.1)
+        self.assertAlmostEqual(trial["mca_prediction"]["cases"]["chain_all_on"], 1.1)
+        self.assertIn("incumbent_analysis", second)
+        packet = loop.read_json(self.path / "round-02" / "scratch" / "feedback.json")
+        self.assertEqual(packet["isa"]["uarch"], "RKL")
+        self.assertEqual(packet["isa"]["sources"]["uops_info"]["sha256"], "a" * 64)
+        self.assertEqual(packet["isa"]["ops"]["ops"]["sad8"]["string"], "VPSADBW (YMM, YMM, YMM)")
+        self.assertEqual(packet["isa"]["incumbent"], second["incumbent_analysis"])
+        prior = packet["prior_rounds"][0]
+        self.assertEqual(prior["incumbent_mca"], incumbent["mca"])
+        self.assertEqual(prior["variants"][0]["model_vs_measured"]["all_on"], {"mca": 1.1, "measured": 0.91})
+        self.assertIn("mca", prior["variants"][0])
+        task = (self.path / "round-02" / "task.txt").read_text()
+        self.assertIn("wsl -d Ubuntu-24.04 -- python3 -I", task)
+        self.assertIn(str(Path(loop.isa_lookup.__file__).resolve()) + " <MNEMONIC> --uarch RKL", task)
+        self.assertIn("isa_docs.py", task)
+        self.assertIn("must cite its source", task)
+        self.verify_test_history(self.state)
+        # Thresholds and decisions are untouched by the model: same verdict as without analysis.
+        self.assertEqual(loop.classify(trial["cases"], trial["threshold"], self.plan["policy"]), "eligible")
+
+    def test_analysis_failure_is_recorded_and_the_campaign_continues(self):
+        self.analysis_plan()
+        with (patch.object(loop, "uops_index", return_value=object()),
+              patch.object(loop.mca_tool, "analyze", side_effect=loop.mca_tool.AnalysisError("llvm-mca exited 1"))):
+            self.drive_two_rounds()
+        first = self.state["rounds"][0]
+        self.assertIn("llvm-mca exited 1", first["incumbent_analysis"]["mca"]["error"])
+        self.assertIn("llvm-mca exited 1", first["variants"][0]["mca"]["error"])
+        self.assertIn("error", first["variants"][0]["mca_prediction"])
+        self.assertEqual(first["outcome"], "promoted")
+        packet = loop.read_json(self.path / "round-02" / "scratch" / "feedback.json")
+        self.assertNotIn("model_vs_measured", packet["prior_rounds"][0]["variants"][0])
+
+    def test_new_plans_include_analysis_unless_disabled(self):
+        settings = dict(advisory=True, uarch="RKL", mca_cpu="rocketlake", mca_iterations=100,
+                        uops_xml="/data/x.xml", uops_xml_sha256="b" * 64, llvm_mca=sys.executable,
+                        objdump=sys.executable)
+
+        def output(argv, **_):
+            return "0" * 40 + "\n" if argv[0] == "git" else "clang version 20\n"
+
+        for disabled in (None, True):
+            directory = self.path / f"plan-{disabled}"
+            directory.mkdir()
+            args = argparse.Namespace(research=None, cxx="clang++-20", budget=600, rounds=2, variants=2,
+                                      backend="openbot", cpu=12, patience=0, continue_from=None, no_analysis=disabled)
+            with (patch.object(loop, "executable", return_value=sys.executable),
+                  patch.object(loop.subprocess, "check_output", side_effect=output),
+                  patch.object(loop, "analysis_settings", return_value=dict(settings)),
+                  patch.object(loop, "op_table", return_value={"method": "static", "ops": {}})):
+                plan = loop.init_plan(directory, args)
+            names = {Path(path).name for path in plan["pins"]}
+            if disabled:
+                self.assertNotIn("analysis", plan)
+                self.assertFalse(names & {"mca.py", "isa_lookup.py", "isa_docs.py"})
+            else:
+                self.assertEqual(plan["analysis"]["ops"], {"method": "static", "ops": {}})
+                self.assertTrue({"mca.py", "isa_lookup.py", "isa_docs.py"} <= names)
+                self.assertIn(sys.executable, plan["pins"])
+            self.assertEqual(loop.pins(plan), plan["pins"])
+
+    def test_op_table_maps_every_operation(self):
+        self.assertEqual(set(loop.op_intrinsics()),
+                         set(variants.BINARY) | set(variants.IMMEDIATE) | set(variants.SPLATS) | {"shufps", "bytes"})
+        self.assertEqual(loop.uops_form("ymm, ymm, imm8"), "YMM, YMM, I8")
 
 
 if __name__ == "__main__":

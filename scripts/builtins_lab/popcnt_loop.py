@@ -16,6 +16,9 @@ import sys
 import time
 
 import dispatch_agy
+import isa_docs
+import isa_lookup
+import mca as mca_tool
 import popcnt_candidates as variants
 import run as runner
 import screen
@@ -86,7 +89,182 @@ def pins(plan):
              LAB / screen.FIXTURES[FIXTURE]["harness"], Path(plan["compiler"]), Path(plan["objcopy"])]
     if backend(plan) == "agy":
         paths.append(Path(plan["agy"]))
+    if "analysis" in plan:
+        # Advisory analysis tools are pinned only for plans that use them (old plans keep old pins).
+        paths += [Path(plan["analysis"]["llvm_mca"]), Path(plan["analysis"]["objdump"]),
+                  Path(isa_lookup.__file__).resolve(), Path(mca_tool.__file__).resolve(),
+                  Path(isa_docs.__file__).resolve()]
     return {str(path): runner.sha256(path) for path in paths}
+
+
+# --- Advisory microarchitecture analysis (new plans only; never part of a promotion decision) ---
+
+ANALYSIS_UARCH = "RKL"
+ANALYSIS_CPU = "rocketlake"
+_INDEXES = {}
+
+
+def analysis_settings():
+    """Default plan["analysis"] when uops.info data, llvm-mca and llvm-objdump are installed."""
+    xml, llvm_mca, objdump = isa_lookup.DEFAULT_XML, Path(mca_tool.DEFAULT_MCA), Path(mca_tool.DEFAULT_OBJDUMP)
+    if not (xml.is_file() and llvm_mca.is_file() and objdump.is_file()):
+        return None
+    settings = dict(advisory=True, uarch=ANALYSIS_UARCH, mca_cpu=ANALYSIS_CPU, mca_iterations=100,
+                    uops_xml=str(xml), uops_xml_sha256=isa_lookup.file_sha256(xml),
+                    llvm_mca=str(llvm_mca), objdump=str(objdump))
+    if isa_docs.INTRINSICS.is_file():
+        settings.update(intrinsics_xml=str(isa_docs.INTRINSICS), intrinsics_sha256=isa_docs.sha256(isa_docs.INTRINSICS))
+    return settings
+
+
+def uops_index(analysis):
+    key = analysis["uops_xml_sha256"]
+    if key not in _INDEXES:
+        _INDEXES[key] = isa_lookup.load_index(analysis["uops_xml"], key)
+    return _INDEXES[key]
+
+
+def intrinsics_guide(analysis):
+    if "intrinsics_xml" not in analysis:
+        return None
+    key = ("intrinsics", analysis["intrinsics_sha256"])
+    if key not in _INDEXES:
+        guide = isa_docs.Intrinsics(Path(analysis["intrinsics_xml"]))
+        if guide.source["sha256"] != analysis["intrinsics_sha256"]:
+            raise ValueError("Intel Intrinsics Guide data differs from the frozen plan")
+        _INDEXES[key] = guide
+    return _INDEXES[key]
+
+
+def failure(error):
+    return {"error": f"{type(error).__name__}: {error}"[:600]}
+
+
+def uops_form(intrinsic_form):
+    """Intrinsics Guide operand form ('ymm, ymm, imm8') -> uops.info form ('YMM, YMM, I8')."""
+    parts = []
+    for part in (intrinsic_form or "").split(","):
+        part = part.strip().upper()
+        parts.append("I8" if part.startswith("IMM") else part)
+    return ", ".join(parts)
+
+
+def op_intrinsics():
+    table = {op: "_mm256_" + name for op, name in variants.BINARY.items()}
+    table.update({op: "_mm256_" + spec[0] for op, spec in variants.IMMEDIATE.items()})
+    table.update(shufps="_mm256_shuffle_ps", bytes="_mm256_setr_epi8")
+    table.update({op: f"_mm256_set1_epi{'64x' if bits == 64 else bits}" for op, bits in variants.SPLATS.items()})
+    return table
+
+
+def op_table(analysis):
+    """Per-op uops.info data: op -> renderer intrinsic -> Intrinsics Guide instruction -> uops.info."""
+    method = ("static: each op's intrinsic in popcnt_candidates.py, its <instruction> in the Intel Intrinsics "
+              "Guide data, then uops.info for that form. The compiler may pick an equivalent instruction "
+              "(for example permute64 is emitted as VPERMPD) or fold a load; constants (splat*, bytes) are "
+              "loop-invariant and hoisted out of the measured loop. The incumbent block lists the real code.")
+    try:
+        index, guide = uops_index(analysis), intrinsics_guide(analysis)
+        if guide is None:
+            raise ValueError("Intel Intrinsics Guide data unavailable")
+        ops = {}
+        for op, name in sorted(op_intrinsics().items()):
+            row = guide.get(name)
+            items = row["instructions"] if row else []
+            if not items:
+                ops[op] = dict(intrinsic=name, instruction=None, note="instruction sequence or constant (no single instruction)")
+                continue
+            item = items[0]
+            entry = isa_lookup.lookup_many([(item["name"], uops_form(item["form"]))], analysis["uarch"], index=index)[0]
+            ops[op] = dict(intrinsic=name, **mca_tool.compact_uops(entry))
+            if not entry.get("found"):
+                ops[op]["instruction"] = f"{item['name']} ({uops_form(item['form'])})"
+        return dict(method=method, uarch=analysis["uarch"], ops=ops)
+    except Exception as error:  # Advisory data must never stop a campaign.
+        return dict(method=method, **failure(error))
+
+
+def analysis_budget(plan):
+    return min(60.0, plan["deadline"] - time.time())
+
+
+def analyze_binary(directory, plan):
+    """Full llvm-mca + uops.info analysis of a built candidate, or {"error": ...}."""
+    analysis = plan["analysis"]
+    seconds = analysis_budget(plan)
+    if seconds < 1:
+        return {"error": "campaign deadline reached; analysis skipped"}
+    try:
+        index = uops_index(analysis)
+        with runner.host_access(exclusive=False, deadline=time.monotonic() + seconds):
+            return mca_tool.analyze(directory / "kernel.so", directory / "analysis", analysis["mca_cpu"],
+                                    analysis["uarch"], analysis["llvm_mca"], analysis["objdump"], index,
+                                    analysis["mca_iterations"], timeout=max(1, int(seconds)))
+    except Exception as error:  # Advisory data must never stop a campaign.
+        return failure(error)
+
+
+def incumbent_analysis(directory, plan):
+    """mca summary plus uops.info/intrinsic data for every instruction in the incumbent's loops."""
+    full = analyze_binary(directory, plan)
+    if "error" in full:
+        return dict(mca=full)
+    summary = mca_tool.compact(full)
+    for symbol, entry in full["functions"].items():
+        summary["functions"][symbol]["critical_sequence"] = entry["throughput"]["bottleneck"].get("critical_sequence", [])
+    instructions = {}
+    try:
+        guide = intrinsics_guide(plan["analysis"])
+    except Exception as error:  # Advisory data must never stop a campaign.
+        guide, summary["intrinsics_error"] = None, failure(error)["error"]
+    for symbol, entry in full["functions"].items():
+        for row in entry.get("uops_info", []):
+            key = row.get("string") or f"{row['mnemonic']} ({row.get('form')})"
+            if key not in instructions:
+                record = {k: row[k] for k in ("ports", "uops", "tp_unrolled", "tp_loop", "latency") if k in row}
+                record.update(instruction=key, example=row["text"], found=row.get("found", False), count={})
+                if guide is not None:
+                    described = isa_docs.describe_instruction(guide, row["mnemonic"], (row.get("form") or "").lower(),
+                                                              160, 240)
+                    if described:
+                        record.update(intrinsic=described["intrinsic"], description=described["description"],
+                                      operation=described["operation"])
+                instructions[key] = record
+            instructions[key]["count"][symbol] = instructions[key]["count"].get(symbol, 0) + 1
+    return dict(mca=summary, instructions=list(instructions.values()), raw=str(directory / "analysis"))
+
+
+def trial_analysis(trial, art, plan, row):
+    full = analyze_binary(art, plan)
+    trial["mca"] = full if "error" in full else mca_tool.compact(full)
+    incumbent = (row or {}).get("incumbent_analysis", {}).get("mca", {})
+    if "error" in trial["mca"] or not incumbent or "error" in incumbent:
+        trial["mca_prediction"] = {"error": "no candidate or incumbent analysis to compare"}
+    else:
+        trial["mca_prediction"] = mca_tool.predict(trial["mca"], incumbent)
+
+
+def isa_section(plan, row):
+    analysis = plan["analysis"]
+    lab = LAB
+    return dict(
+        advisory="Model and reference data only; the runner's A/A and A/B measurements decide promotion.",
+        uarch=analysis["uarch"],
+        sources=dict(uops_info=dict(xml=Path(analysis["uops_xml"]).name, sha256=analysis["uops_xml_sha256"]),
+                     llvm_mca=dict(cpu=analysis["mca_cpu"], iterations=analysis["mca_iterations"]),
+                     intrinsics_guide=analysis.get("intrinsics_sha256")),
+        method=("llvm-mca analyses the innermost loop of lab_popcnt (runtime-mask cases), lab_popcnt_even "
+                "(even_static) and lab_popcnt_chain (chain_*). cycles_per_iteration is the 100-iteration "
+                "steady state; in lab_popcnt_chain it is bounded by the loop-carried dependency, so it "
+                "estimates latency. one_iteration_latency is the dispatch-to-last-execute span of one "
+                "iteration in the -iterations=1 timeline. mca_prediction is candidate/incumbent per case."),
+        incumbent=row.get("incumbent_analysis", {"mca": {"error": "not analysed"}}),
+        ops=analysis.get("ops"),
+        query=dict(uops_info=f"python3 -I {lab / 'isa_lookup.py'} <MNEMONIC> --uarch {analysis['uarch']} [--form \"YMM, YMM, YMM\"]",
+                   intrinsics=f"python3 -I {lab / 'isa_docs.py'} intrinsic <name> | intrinsic --instruction <MNEMONIC>",
+                   agner=f"python3 -I {lab / 'isa_docs.py'} agner <MNEMONIC>",
+                   manuals=f"{isa_docs.VENV_PYTHON} -I {lab / 'isa_docs.py'} search \"<query>\" --source sdm|orm|agner-micro|agner-tables"),
+    )
 
 
 def remaining(plan, limit):
@@ -164,6 +342,11 @@ def init_plan(directory, args):
                             reps=screen.DEFAULT_REPS, batch_ms=screen.DEFAULT_BATCH_MS),
                 policy=dict(min_gain=MIN_GAIN, aa_cap=AA_CAP, regression_cap=REGRESSION_CAP,
                             primary=PRIMARY, patience=args.patience, screen_timeout=300, agent_timeout=360))
+    if not getattr(args, "no_analysis", None):
+        settings = analysis_settings()
+        if settings is not None:
+            settings["ops"] = op_table(settings)
+            plan["analysis"] = settings
     plan["pins"] = pins(plan)
     if args.continue_from:
         plan["seed"], plan["seed_emission"], plan["archives"] = load_archive(args.continue_from.resolve(), plan)
@@ -205,17 +388,36 @@ def kernel_binary(directory, program, plan):
     return binary
 
 
+def model_vs_measured(item):
+    """Advisory llvm-mca ratio next to the measured A/B point per case (only analysed, measured trials)."""
+    predicted = item.get("mca_prediction", {}).get("cases", {})
+    return {case: dict(mca=predicted[case], measured=row["point"])
+            for case, row in sorted(item.get("cases", {}).items()) if case in predicted}
+
+
 def feedback_rounds(rows):
+    # mca fields exist only in plans with "analysis"; older ledgers produce the same packets as before.
     fields = ("id", "source", "mechanism", "prediction", "falsifier", "program", "verdict", "reason",
-              "emission_sha", "threshold", "primary", "aa_cases", "cases", "aa_sha", "ab_sha")
-    return [dict(round=row["round"], incumbent=row["incumbent"], outcome=row.get("outcome"),
-                 promoted=row.get("promoted"),
-                 variants=[{key: item[key] for key in fields if key in item} for item in row["variants"]])
-            for row in rows]
+              "emission_sha", "threshold", "primary", "aa_cases", "cases", "aa_sha", "ab_sha",
+              "mca", "mca_prediction")
+    result = []
+    for row in rows:
+        entries = []
+        for item in row["variants"]:
+            entry = {key: item[key] for key in fields if key in item}
+            if "mca_prediction" in item and model_vs_measured(item):
+                entry["model_vs_measured"] = model_vs_measured(item)
+            entries.append(entry)
+        summary = dict(round=row["round"], incumbent=row["incumbent"], outcome=row.get("outcome"),
+                       promoted=row.get("promoted"), variants=entries)
+        if "incumbent_analysis" in row:
+            summary["incumbent_mca"] = row["incumbent_analysis"].get("mca")
+        result.append(summary)
+    return result
 
 
 def feedback_packet(plan, incumbent, history):
-    return dict(
+    packet = dict(
         schema=1,
         round=history[-1]["round"],
         incumbent=dict(id=history[-1]["incumbent"], program=incumbent),
@@ -227,6 +429,33 @@ def feedback_packet(plan, incumbent, history):
         archives=[dict(path=archive["path"], incumbent=archive["incumbent"], rounds=archive["rounds"])
                   for archive in plan.get("archives", [])],
         prior_rounds=feedback_rounds(history[:-1]),
+    )
+    if "analysis" in plan:
+        packet["isa"] = isa_section(plan, history[-1])
+    return packet
+
+
+def analysis_prompt(plan):
+    if "analysis" not in plan:
+        return ""
+    analysis = plan["analysis"]
+    prefix = "wsl -d Ubuntu-24.04 -- " if backend(plan) == "openbot" else ""
+    lookup, docs = LAB / "isa_lookup.py", LAB / "isa_docs.py"
+    return (
+        f"Microarchitecture data for {analysis['uarch']} (advisory; only the controller's measurements decide) "
+        "is in the packet's isa section: uops.info ports, uops, throughput and per-operand latency for every "
+        "instruction in the incumbent's measured loops with its Intel intrinsic description, a per-op table "
+        f"for the operation list, and llvm-mca (-mcpu={analysis['mca_cpu']}) predictions for the incumbent. "
+        "Each prior candidate carries its llvm-mca summary (mca), the predicted candidate/incumbent ratio "
+        "(mca_prediction) and model_vs_measured; check how well the model predicted past measurements before "
+        "relying on it. You may run these read-only queries for more data:\n"
+        f"  {prefix}python3 -I {lookup} <MNEMONIC> --uarch {analysis['uarch']}\n"
+        f"  {prefix}python3 -I {docs} intrinsic <name>   (or: intrinsic --instruction <MNEMONIC>)\n"
+        f"  {prefix}python3 -I {docs} agner <MNEMONIC>\n"
+        f"  {prefix}{isa_docs.VENV_PYTHON} -I {docs} search \"<query>\" --source sdm|orm|agner-micro|agner-tables\n"
+        "Every latency, port or throughput number in mechanism and prediction must cite its source: "
+        "uops.info, Intel SDM page, Optimization Reference Manual (ORM) page, Agner (sheet or page), "
+        "llvm-mca, or a measurement in this packet (round and candidate id).\n"
     )
 
 
@@ -259,6 +488,7 @@ def backend_task(directory, plan):
         "benchmarks, or emit native code. The controller renders and tests every proposal and owns "
         "all benchmark decisions.\n"
         + variants.instruction_prompt() + "\n"
+        + analysis_prompt(plan)
         + destination + ' with {"variants": [...]}. Each entry must have '
         'exactly source, mechanism, prediction, falsifier (nonempty strings), and program ({"ops": [], "result": 0}). '
         f"Propose at most {plan['variants_per_round']} distinct candidates. "
@@ -520,6 +750,9 @@ def run_trial(directory, state, trial, plan, baseline):
     binary_sha = runner.sha256(binary)
     fingerprint = runner.sha256(art / "emitted.bin")
     trial.update(binary_sha=binary_sha, emission_sha=fingerprint)
+    if "analysis" in plan and "mca" not in trial:
+        row = next((row for row in state["rounds"] if any(item is trial for item in row["variants"])), None)
+        trial_analysis(trial, art, plan, row)
     if (any(item.get("emission_sha") == fingerprint for item in archived)
             or any(archive["seed_emission"] == fingerprint for archive in archives)):
         trial.update(verdict="duplicate", reason="archived emitted binary")
@@ -720,6 +953,11 @@ def run_campaign(directory, plan, state):
         except DeadlineExceeded:
             stop_budget()
             return
+        if "analysis" in plan and "incumbent_analysis" not in row and not row.get("admitted") \
+                and not (round_dir / "dispatch-started.json").exists():
+            # Frozen into the ledger before the proposal request so the packet stays verifiable.
+            row["incumbent_analysis"] = incumbent_analysis(baseline_dir, plan)
+            checkpoint()
         if not row.get("admitted"):
             try:
                 row["variants"] = admit(propose(round_dir, plan, baseline_program, state["rounds"]),
@@ -769,6 +1007,8 @@ def main(argv=None):
     parser.add_argument("--continue-from", type=Path, help="inherit a terminal campaign's incumbent and attempts")
     parser.add_argument("--backend", choices=("agy", "openbot"),
                         help="agy runs the CLI per round; openbot pauses (exit 3) for a persistent OpenBot agent")
+    parser.add_argument("--no-analysis", action="store_true", default=None,
+                        help="do not add advisory uops.info/llvm-mca analysis to a new plan")
     args = parser.parse_args(argv)
     directory = args.output.resolve()
     if directory.is_relative_to(REPO):
@@ -780,7 +1020,8 @@ def main(argv=None):
             plan_path, state_path = directory / "plan.json", directory / "state.json"
             options = dict(cpu=args.cpu, cxx=args.cxx, rounds=args.rounds,
                            variants=args.variants, budget=args.budget, patience=args.patience,
-                           research=args.research, continue_from=args.continue_from, backend=args.backend)
+                           research=args.research, continue_from=args.continue_from, backend=args.backend,
+                           no_analysis=args.no_analysis)
             if plan_path.exists():
                 if any(value is not None for value in options.values()):
                     raise ValueError("resume with the output path alone; campaign inputs are frozen")

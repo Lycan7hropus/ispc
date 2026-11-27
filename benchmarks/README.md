@@ -489,6 +489,50 @@ identifies the selected graph and evidence for the paired POPCNT packet.
 Submit the matching reviewed ISPC patch to the POPCNT T1 evaluator.
 The T0 loop records the handoff and does not generate a compiler patch.
 
+### Advisory microarchitecture data (uops.info, llvm-mca, manuals)
+
+New POPCNT campaigns record `plan["analysis"]` (uarch RKL, `-mcpu=rocketlake`, the uops.info
+XML SHA-256, llvm-mca and llvm-objdump paths) when /home/zwo7a/isa-data/uops.info and LLVM 20
+are installed. Pass `--no-analysis` on the first invocation to omit it. The tools and the three
+scripts below are pinned only in plans that have this field. Existing plans produce the same
+pins, feedback packets, task text and history checks as before. The analysis is advisory:
+it never changes a gate, threshold, budget or timing protocol, and a failure is recorded as
+`{"error": ...}` without stopping the campaign.
+
+Each round freezes `incumbent_analysis` in the ledger before the proposal request. Each built
+candidate gets `mca` and `mca_prediction` (llvm-mca cycles/iteration, candidate divided by
+incumbent, per screen case). Feedback rounds show `model_vs_measured` next to the measured A/B
+points. The packet's `isa` section lists uops.info data and intrinsic descriptions for every
+instruction in the incumbent's measured loops. It also has a per-op table built statically:
+op, then the renderer's intrinsic, then the Intrinsics Guide `<instruction>`, then uops.info.
+The compiler can still choose another instruction, for example VPERMPD for `permute64`.
+The task asks agents to cite a source for every latency or port number: uops.info, an
+SDM/ORM page, Agner, llvm-mca or a packet measurement. Raw llvm-mca reports are kept in
+`candidates/<id>/analysis/`.
+
+    python3 -I scripts/builtins_lab/isa_lookup.py VPACKUSDW --form "YMM, YMM, YMM" --uarch RKL [--json]
+    python3 -I scripts/builtins_lab/mca.py CAMPAIGN/candidates/ID --baseline CAMPAIGN/seed --output /tmp/mca-ID
+    python3 -I scripts/builtins_lab/isa_docs.py intrinsic _mm256_sad_epu8      # or: intrinsic --instruction VPSADBW
+    python3 -I scripts/builtins_lab/isa_docs.py agner VPSADBW                 # IceLake sheet (closest to Cypress Cove)
+    /home/zwo7a/isa-data/.venv/bin/python -I scripts/builtins_lab/isa_docs.py search "bypass delay" --source orm
+
+`isa_lookup.py` builds a gzip JSON index next to the XML once (about 13 s), named after the
+XML's SHA-256. Later queries take about 1.4 s. `mca.py` analyses the innermost
+single-basic-block loop of `lab_popcnt` (the runtime-mask cases), `lab_popcnt_even`
+(`even_static`) and `lab_popcnt_chain` (`chain_*`). Those are the functions that the masked
+screen harness dlsym()s. It reports throughput (`-iterations=100`: cycles/iteration, Block
+RThroughput, IPC, uops, port pressure and bottleneck analysis). It also estimates
+single-group latency from the dispatch-to-last-execute span of an `-iterations=1` timeline.
+In `lab_popcnt_chain` each group depends on the previous result, so its cycles/iteration is
+the model's loop-carried latency. llvm-mca uses LLVM's Ice Lake scheduling model for
+rocketlake. It does not model the front end or the outer repeat loop. `isa_docs.py search`
+builds a per-page text cache (keyed by PDF SHA-256) next to each PDF on first use. That step
+needs pypdf from the venv. On this host it took about 48 s for the SDM, 10 s for the ORM and
+6-9 s for each Agner PDF. Search results contain only short snippets with page numbers,
+and packets contain no PDF text. All
+downloaded data is parsed, never executed. DTD/entity declarations in the XML files are
+rejected.
+
 ### Final POPCNT benchmark gate
 
 The POPCNT task adapter enables `official_popcnt` for its T1 and full tasks.
