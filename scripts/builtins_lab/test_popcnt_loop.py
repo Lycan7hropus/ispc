@@ -1,0 +1,197 @@
+# Copyright (c) 2026, Intel Corporation
+# SPDX-License-Identifier: BSD-3-Clause
+"""Transition and admission checks for the POPCNT mining runner."""
+
+from copy import deepcopy
+from pathlib import Path
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+import popcnt_candidates as variants
+import popcnt_loop as loop
+
+
+def proposal(program):
+    return dict(source="CRoaring Figure 2; Rocket Lake shuffle latency", mechanism="single-operation change",
+                prediction="preserve eight independent counts", falsifier="oracle or measured regression", program=program)
+
+
+def alternate():
+    program = deepcopy(variants.seed())
+    program["ops"][4][0] = "srl64"
+    return program
+
+
+def paired_rows(low=0.995, high=1.005):
+    return {name: dict(ci95=[low, high], point=(low + high) / 2) for name in loop.CASES}
+
+
+class LoopTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name)
+        self.plan = dict(schema=1, revision="0" * 40, seed=variants.seed(), deadline=time.time() + 600,
+                         round_limit=5, variants_per_round=3,
+                         policy=dict(min_gain=0.01, aa_cap=0.05, regression_cap=0.03,
+                                     primary="all_on", patience=2))
+        self.state = loop.new_state(self.plan)
+
+    def make_binary(self, directory, program, plan):
+        directory.mkdir(parents=True, exist_ok=True)
+        loop.write_json(directory / "program.json", program)
+        binary = directory / "kernel.so"
+        binary.write_text(loop.digest(program))
+        (directory / "emitted.bin").write_text(loop.digest(program))
+        return binary
+
+    def fake_screen(self, directory, name, baseline, candidate, plan, threshold):
+        output = directory / name
+        output.mkdir()
+        rows = paired_rows()
+        if name == "ab":
+            rows["all_on"] = dict(ci95=[0.89, 0.92], point=0.91)
+        loop.write_json(output / "report.json", {"phase": name, "measurements": rows})
+        return "ok", None, rows
+
+    def broken_identity(self, directory, name, baseline, candidate, plan, threshold):
+        self.fake_screen(directory, name, baseline, candidate, plan, threshold)
+        return "ok", None, paired_rows(0.92, 1.01)
+
+    def verify_test_history(self, checkpoint):
+        with patch.object(loop, "verified_report", side_effect=lambda report, *_: report["measurements"]):
+            loop.verify_history(self.path, checkpoint, self.plan)
+
+    def test_expired_campaign_records_budget_without_compiling_seed(self):
+        self.plan["deadline"] = time.time() - 1
+        with patch.object(loop, "kernel_binary") as build:
+            loop.run_campaign(self.path, self.plan, self.state)
+        self.assertEqual(loop.read_json(self.path / "state.json")["status"], "budget")
+        build.assert_not_called()
+
+    def test_champion_flows_to_next_round_and_stops_after_two_duplicates(self):
+        program = alternate()
+        generated = {"variants": [proposal(program)]}
+        with (patch.object(loop, "kernel_binary", side_effect=self.make_binary),
+              patch.object(loop, "propose", return_value=generated) as provider,
+              patch.object(loop, "screen_trial", side_effect=self.fake_screen) as screen):
+            loop.run_campaign(self.path, self.plan, self.state)
+        self.assertEqual(self.state["status"], "converged")
+        self.assertEqual([row["outcome"] for row in self.state["rounds"]],
+                         ["promoted", "no_promotion", "no_promotion"])
+        self.assertEqual(provider.call_args_list[1].args[2], program)
+        self.assertEqual(screen.call_count, 2)
+        self.assertEqual([row["variants"][0]["verdict"] for row in self.state["rounds"]],
+                         ["eligible", "duplicate", "duplicate"])
+        self.assertEqual(loop.read_json(self.path / "t1-handoff.json")["status"],
+                         "requires_ispc_patch_and_paired_t1")
+        self.verify_test_history(self.state)
+        modified = deepcopy(self.state)
+        modified["rounds"][0]["variants"][0]["primary"]["point"] = 0.01
+        with self.assertRaisesRegex(ValueError, "recorded candidate decision contradicts"):
+            self.verify_test_history(modified)
+        artifact = loop.candidate_paths(self.path, self.state["incumbent"])
+        program_path = artifact / "program.json"
+        program_path.unlink()
+        with self.assertRaisesRegex(ValueError, "archived candidate program changed"):
+            self.verify_test_history(self.state)
+        loop.write_json(program_path, program)
+        result = artifact / "ab" / "report.json"
+        result.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "recorded ab_sha changed"):
+            self.verify_test_history(self.state)
+
+    def test_failed_aa_never_runs_ab_and_does_not_prove_convergence(self):
+        self.plan["round_limit"] = 1
+        generated = {"variants": [proposal(alternate())]}
+        with (patch.object(loop, "kernel_binary", side_effect=self.make_binary),
+              patch.object(loop, "propose", return_value=generated),
+              patch.object(loop, "screen_trial", side_effect=self.broken_identity) as screen):
+            loop.run_campaign(self.path, self.plan, self.state)
+        self.assertEqual(screen.call_count, 1)
+        self.assertEqual(screen.call_args.args[1], "aa")
+        self.assertEqual(self.state["incumbent"], "seed")
+        self.assertEqual(self.state["rounds"][0]["outcome"], "inconclusive")
+        self.assertEqual(self.state["no_progress"], 0)
+        self.assertFalse((self.path / "t1-handoff.json").exists())
+
+    def test_interrupted_screen_is_not_rerun(self):
+        loop.write_json(self.path / "aa-started.json", {"argv": ["existing-process"]})
+        with patch.object(loop.runner, "execute") as execute:
+            status, reason, _ = loop.screen_trial(self.path, "aa", self.path, self.path, self.plan, 0.01)
+        self.assertEqual(status, "inconclusive")
+        self.assertIn("not repeated", reason)
+        execute.assert_not_called()
+
+    def test_resumed_finished_report_is_consumed_without_execution(self):
+        loop.write_json(self.path / "aa-started.json", {"argv": ["existing-process"]})
+        (self.path / "aa").mkdir()
+        loop.write_json(self.path / "aa" / "report.json", {"status": "screened_not_accepted"})
+        with (patch.object(loop.runner, "execute") as execute,
+              patch.object(loop, "verified_report", return_value=paired_rows()) as verify):
+            status, _, cases = loop.screen_trial(self.path, "aa", self.path, self.path, self.plan, 0.01)
+        self.assertEqual((status, cases), ("ok", paired_rows()))
+        verify.assert_called_once()
+        execute.assert_not_called()
+
+    def test_resume_skips_a_completed_trial_even_before_round_selection(self):
+        program = alternate()
+        item = loop.admit({"variants": [proposal(program)]}, 1)[0]
+        self.state["rounds"].append(dict(round=1, incumbent="seed", variants=[item], admitted=True))
+        with (patch.object(loop, "kernel_binary", side_effect=self.make_binary),
+              patch.object(loop, "propose", return_value={"variants": []}),
+              patch.object(loop, "screen_trial", side_effect=self.fake_screen)):
+            baseline = self.make_binary(self.path / "seed", self.plan["seed"], self.plan)
+            loop.run_trial(self.path, self.state, item, self.plan, baseline)
+        checkpoint = self.path / "state.json"
+        loop.write_json(checkpoint, self.state)
+        resumed = loop.read_json(checkpoint)
+        with (patch.object(loop, "kernel_binary", side_effect=self.make_binary),
+              patch.object(loop, "propose", return_value={"variants": []}),
+              patch.object(loop, "screen_trial") as screen):
+            self.verify_test_history(resumed)
+            loop.run_campaign(self.path, self.plan, resumed)
+        self.assertEqual(resumed["incumbent"], loop.digest(program))
+        self.assertEqual(resumed["rounds"][0]["outcome"], "promoted")
+        screen.assert_not_called()
+
+    def test_emitted_duplicates_skip_timing(self):
+        program = alternate()
+        generated = {"variants": [proposal(program)]}
+        def identical(directory, ignored_program, plan):
+            binary = self.make_binary(directory, plan["seed"], plan)
+            if directory.name != "seed":
+                binary.write_text("same text and rodata with a different build-ID note")
+            return binary
+        self.plan["round_limit"] = 1
+        with (patch.object(loop, "kernel_binary", side_effect=identical),
+              patch.object(loop, "propose", return_value=generated),
+              patch.object(loop, "screen_trial") as screen):
+            loop.run_campaign(self.path, self.plan, self.state)
+        self.assertEqual(self.state["rounds"][0]["variants"][0]["reason"], "previous emitted binary")
+        screen.assert_not_called()
+
+    def test_reject_native_text_and_invalid_arguments_before_compiling(self):
+        program = alternate()
+        program["ops"][0] = ["bytes", [0] * 15 + ["0); extern void injected();"]]
+        item = loop.admit({"variants": [proposal(program)]}, 1)[0]
+        self.assertEqual(item["verdict"], "admission_rejected")
+        for bad in (["call", "input"], ["srl64", "v0", 64], ["add32", 999, "v0"]):
+            program["ops"][0] = bad
+            with self.assertRaises(ValueError):
+                variants.render(program, variants.FRAME.read_text())
+
+    def test_regressions_and_wide_guards_do_not_promote(self):
+        rows = paired_rows(0.95, 1.02)
+        rows["all_on"] = dict(ci95=[0.90, 0.94], point=0.92)
+        self.assertEqual(loop.classify(rows, 0.01, self.plan["policy"]), "eligible")
+        rows["even"]["ci95"] = [0.98, 1.04]
+        self.assertEqual(loop.classify(rows, 0.01, self.plan["policy"]), "inconclusive")
+        rows["even"]["ci95"] = [1.04, 1.06]
+        self.assertEqual(loop.classify(rows, 0.01, self.plan["policy"]), "regression")
+
+
+if __name__ == "__main__":
+    unittest.main()

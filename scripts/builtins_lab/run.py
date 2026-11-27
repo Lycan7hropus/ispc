@@ -141,7 +141,7 @@ def stop_process_tree(root_pid):
             signal_owned(pid, started, signal.SIGKILL)
 
 
-def execute(argv, output, timeout, *, cwd=None, env=None):
+def execute(argv, output, timeout, *, cwd=None, env=None, on_start=None):
     if not isinstance(argv, list) or not argv or not all(isinstance(x, str) for x in argv):
         raise ValueError("commands must be nonempty arrays of strings")
     managed = os.environ.get("ISPC_BUILTINS_MANAGED_GROUP") == "1"
@@ -161,6 +161,8 @@ def execute(argv, output, timeout, *, cwd=None, env=None):
         with subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT,
                               cwd=cwd, env=process_env, start_new_session=not managed) as process:
             try:
+                if on_start is not None:
+                    on_start(process.pid)
                 code = process.wait(timeout=timeout)
             except BaseException:
                 stop_process_tree(process.pid)

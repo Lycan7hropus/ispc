@@ -47,7 +47,7 @@ def backend_result(log):
     return result if isinstance(result, dict) else None
 
 
-def dispatch(task, repo, output, timeout=360, expected=()):
+def dispatch(task, repo, output, timeout=360, expected=(), *, effort=None, on_start=None, evidence=None):
     if timeout < 30:
         raise ValueError('timeout must be at least 30 seconds')
     executable = shutil.which('agy')
@@ -61,11 +61,20 @@ def dispatch(task, repo, output, timeout=360, expected=()):
     repo = Path(repo).resolve()
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False)
-    task_copy = output / 'task.txt'
+    host_output = output if evidence is None else Path(evidence).resolve()
+    if evidence is not None:
+        if host_output.is_relative_to(output):
+            raise ValueError('dispatch evidence must be outside agent-writable output')
+        host_output.mkdir(parents=True, exist_ok=False)
+    task_copy = host_output / 'task.txt'
     task_copy.write_text(task_text)
     command = [executable, '--sandbox', '--mode', 'accept-edits',
                '--add-dir', str(repo), '--print-timeout', str(timeout - 10) + 's',
                '--output-format', 'stream-json', '--print', task_text]
+    if effort is not None:
+        if effort not in {"low", "medium", "high"}:
+            raise ValueError("unknown agy effort")
+        command[1:1] = ["--effort", effort]
     before = workspace_identity(repo, output)
     report = dict(status='running', backend='agy', cwd=str(output),
                   executable=executable, executable_sha256=runner.sha256(Path(executable)),
@@ -77,13 +86,23 @@ def dispatch(task, repo, output, timeout=360, expected=()):
                   limitation='Sandbox and task instructions do not prove completion or correctness; review retained artifacts.')
 
     def save():
-        (output / 'dispatch.json').write_text(json.dumps(report, indent=2) + '\n')
+        path = host_output / 'dispatch.json'
+        if evidence is None:
+            path.write_text(json.dumps(report, indent=2) + '\n')
+        else:
+            draft = path.with_suffix('.tmp')
+            draft.write_text(json.dumps(report, indent=2) + '\n')
+            draft.replace(path)
 
     save()
     try:
-        runner.execute(command, output / 'agy.log', timeout, cwd=output)
+        log_path = host_output / 'agy.log'
+        options = {} if on_start is None else {'on_start': on_start}
+        runner.execute(command, log_path, timeout, cwd=output, **options)
+        if evidence is not None and log_path.stat().st_size > 4 * 1024 * 1024:
+            raise ValueError('agent transport log exceeds bounded parser input')
         report['status'] = 'process_exited_for_review'
-        log = (output / 'agy.log').read_text(encoding='utf-8', errors='replace')
+        log = log_path.read_text(encoding='utf-8', errors='replace')
         result = backend_result(log)
         if result is not None:
             report['backend_reported'] = {key: result[key] for key in
