@@ -83,6 +83,51 @@ def remaining(plan, limit):
     return seconds
 
 
+def load_archive(directory, plan):
+    previous = read_json(directory / "plan.json")
+    state = read_json(directory / "state.json")
+    if state["status"] not in {"converged", "round_limit", "budget", "agent_failure"}:
+        raise ValueError("continue from a terminal campaign")
+    if state["plan_sha"] != digest(previous) or previous["screen"] != plan["screen"]:
+        raise ValueError("archive plan or benchmark settings differ")
+    for filename in (variants.FRAME.name, Path(variants.__file__).name, "screen.py",
+                     screen.FIXTURES[FIXTURE]["harness"]):
+        old = {sha for path, sha in previous["pins"].items() if Path(path).name == filename}
+        new = {sha for path, sha in plan["pins"].items() if Path(path).name == filename}
+        if len(old) != 1 or old != new:
+            raise ValueError(f"archive benchmark input differs: {filename}")
+    for tool in ("compiler", "objcopy"):
+        if previous["pins"][previous[tool]] != plan["pins"][plan[tool]]:
+            raise ValueError(f"archive {tool} differs")
+    seed = candidate_paths(directory, "seed")
+    incumbent_id = state["incumbent"]
+    incumbent = candidate_paths(directory, incumbent_id)
+    best = read_json(incumbent / "program.json")
+    if (read_json(seed / "program.json") != previous["seed"]
+            or (best != previous["seed"] if incumbent_id == "seed" else digest(best) != incumbent_id)):
+        raise ValueError("archive seed or incumbent program differs")
+    for row in state["rounds"]:
+        for trial in row["variants"]:
+            if "program" not in trial:
+                continue
+            if digest(trial["program"]) != trial["id"]:
+                raise ValueError("archive candidate program differs")
+            artifact = candidate_paths(directory, trial)
+            for field, name in (("emission_sha", "emitted.bin"), ("aa_sha", "aa/report.json"),
+                                ("ab_sha", "ab/report.json")):
+                if field in trial and runner.sha256(artifact / name) != trial[field]:
+                    raise ValueError(f"archive {field} differs for {trial['id']}")
+    seed_emission = read_json(seed / "binary.json")["emission"]
+    best_emission = read_json(incumbent / "binary.json")["emission"]
+    if (runner.sha256(seed / "emitted.bin") != seed_emission
+            or runner.sha256(incumbent / "emitted.bin") != best_emission):
+        raise ValueError("archive seed or incumbent emission differs")
+    archive = dict(path=str(directory), plan_sha=digest(previous), state_sha=digest(state),
+                   seed_program_sha=digest(previous["seed"]), seed_emission=seed_emission,
+                   incumbent=incumbent_id, status=state["status"], rounds=feedback_rounds(state["rounds"]))
+    return best, best_emission, [*previous.get("archives", []), archive]
+
+
 def init_plan(directory, args):
     revision = subprocess.check_output(["git", "-C", str(REPO), "rev-parse", "HEAD"], text=True).strip()
     research = ""
@@ -105,6 +150,8 @@ def init_plan(directory, args):
                 policy=dict(min_gain=MIN_GAIN, aa_cap=AA_CAP, regression_cap=REGRESSION_CAP,
                             primary=PRIMARY, patience=args.patience, screen_timeout=300, agent_timeout=360))
     plan["pins"] = pins(plan)
+    if args.continue_from:
+        plan["seed"], plan["seed_emission"], plan["archives"] = load_archive(args.continue_from.resolve(), plan)
     write_json(directory / "plan.json", plan)
     return plan
 
@@ -143,9 +190,16 @@ def kernel_binary(directory, program, plan):
     return binary
 
 
-def feedback_packet(plan, incumbent, history):
+def feedback_rounds(rows):
     fields = ("id", "source", "mechanism", "prediction", "falsifier", "program", "verdict", "reason",
               "emission_sha", "threshold", "primary", "aa_cases", "cases", "aa_sha", "ab_sha")
+    return [dict(round=row["round"], incumbent=row["incumbent"], outcome=row.get("outcome"),
+                 promoted=row.get("promoted"),
+                 variants=[{key: item[key] for key in fields if key in item} for item in row["variants"]])
+            for row in rows]
+
+
+def feedback_packet(plan, incumbent, history):
     return dict(
         schema=1,
         round=history[-1]["round"],
@@ -155,12 +209,9 @@ def feedback_packet(plan, incumbent, history):
         host=plan["host"],
         cases=sorted(CASES),
         research=plan["research"],
-        prior_rounds=[
-            dict(round=row["round"], incumbent=row["incumbent"], outcome=row["outcome"],
-                 promoted=row.get("promoted"),
-                 variants=[{key: item[key] for key in fields if key in item} for item in row["variants"]])
-            for row in history[:-1]
-        ],
+        archives=[dict(path=archive["path"], incumbent=archive["incumbent"], rounds=archive["rounds"])
+                  for archive in plan.get("archives", [])],
+        prior_rounds=feedback_rounds(history[:-1]),
     )
 
 
@@ -170,6 +221,8 @@ def backend_task(directory, plan):
         "Design improvements for an x86 AVX2 ISPC varying int64 popcnt register primitive.\n"
         "Read ../scratch/feedback.json first. It contains the current incumbent graph, prior tested "
         "graphs, runner decisions and per-case results, and the frozen policy and research. "
+        "Read archives as well as prior_rounds. Avoid known mechanisms unless a specific code-generation "
+        "change addresses the recorded failure. A different ordering alone is not a new mechanism. "
         "A timing ratio below 1 means lower candidate time relative to that round's incumbent. "
         "An absent case result means no usable A/B measurement. Check prior graphs and outcomes "
         "before proposing a different mechanism. Change one mechanism per proposal. Explain why "
@@ -385,6 +438,12 @@ def run_trial(directory, state, trial, plan, baseline):
         raise ValueError("frozen candidate program changed")
     earlier = [item for row in state["rounds"] for item in row["variants"]
                if "verdict" in item and item is not trial]
+    archives = plan.get("archives", [])
+    archived = [item for archive in archives for row in archive["rounds"] for item in row["variants"]]
+    if (any(item.get("id") == trial["id"] for item in archived)
+            or any(archive["seed_program_sha"] == trial["id"] for archive in archives)):
+        trial.update(verdict="duplicate", reason="archived program")
+        return
     if trial["id"] == digest(plan["seed"]) or any(item.get("id") == trial["id"] for item in earlier):
         trial.update(verdict="duplicate", reason="previous program")
         return
@@ -397,6 +456,10 @@ def run_trial(directory, state, trial, plan, baseline):
     binary_sha = runner.sha256(binary)
     fingerprint = runner.sha256(art / "emitted.bin")
     trial.update(binary_sha=binary_sha, emission_sha=fingerprint)
+    if (any(item.get("emission_sha") == fingerprint for item in archived)
+            or any(archive["seed_emission"] == fingerprint for archive in archives)):
+        trial.update(verdict="duplicate", reason="archived emitted binary")
+        return
     if fingerprint in {runner.sha256(baseline.parent / "emitted.bin"),
                        runner.sha256(directory / "seed" / "emitted.bin"),
                        *(item.get("emission_sha") for item in earlier)}:
@@ -559,6 +622,9 @@ def run_campaign(directory, plan, state):
     try:
         remaining(plan, 1)
         kernel_binary(directory / "seed", plan["seed"], plan)
+        if ("seed_emission" in plan
+                and runner.sha256(directory / "seed" / "emitted.bin") != plan["seed_emission"]):
+            raise ValueError("rebuilt seed differs from the archived incumbent emission")
     except DeadlineExceeded:
         stop_budget()
         return
@@ -628,6 +694,7 @@ def main(argv=None):
     parser.add_argument("--budget", type=int, help="wall-clock seconds, including interruptions")
     parser.add_argument("--patience", type=int, help="rounds without promotion before stopping (0 disables)")
     parser.add_argument("--research", type=Path, help="public research notes to include in the frozen agent task")
+    parser.add_argument("--continue-from", type=Path, help="inherit a terminal campaign's incumbent and attempts")
     args = parser.parse_args(argv)
     directory = args.output.resolve()
     if directory.is_relative_to(REPO):
@@ -638,7 +705,8 @@ def main(argv=None):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             plan_path, state_path = directory / "plan.json", directory / "state.json"
             options = dict(cpu=args.cpu, cxx=args.cxx, rounds=args.rounds,
-                           variants=args.variants, budget=args.budget, patience=args.patience, research=args.research)
+                           variants=args.variants, budget=args.budget, patience=args.patience,
+                           research=args.research, continue_from=args.continue_from)
             if plan_path.exists():
                 if any(value is not None for value in options.values()):
                     raise ValueError("resume with the output path alone; campaign inputs are frozen")
@@ -650,8 +718,8 @@ def main(argv=None):
                                          patience=PATIENCE).items():
                     if getattr(args, key) is None:
                         setattr(args, key, default)
-                if args.cpu < 0 or not 1 <= args.rounds <= 8 or not 1 <= args.variants <= 4 or not 60 <= args.budget <= 7200:
-                    raise ValueError("CPU must be nonnegative, rounds 1..8, variants 1..4, budget 60..7200")
+                if args.cpu < 0 or not 1 <= args.rounds <= 32 or not 1 <= args.variants <= 4 or not 60 <= args.budget <= 21600:
+                    raise ValueError("CPU must be nonnegative, rounds 1..32, variants 1..4, budget 60..21600")
                 if not 0 <= args.patience <= 8:
                     raise ValueError("patience must be 0..8 rounds")
                 if args.cpu not in os.sched_getaffinity(0):
@@ -667,7 +735,7 @@ def main(argv=None):
             run_campaign(directory, plan, state)
             print(state["status"])
             return 0 if state["status"] in {"converged", "round_limit", "budget"} else 2
-    except (OSError, ValueError, InterruptedStage, subprocess.SubprocessError) as error:
+    except (OSError, KeyError, TypeError, ValueError, InterruptedStage, subprocess.SubprocessError) as error:
         print(str(error), file=sys.stderr)
         return 2
 

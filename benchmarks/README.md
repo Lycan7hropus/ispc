@@ -462,6 +462,15 @@ new call continue the same search from saved evidence without relying on
 conversation history. Use the runner version and worktree pinned by an
 existing campaign to resume it.
 
+To start a longer search from a completed campaign, pass
+`--continue-from /absolute/previous/campaign` and a new output path.
+The runner verifies compatible compiler and fixture inputs, inherits the prior
+incumbent, and freezes the archived attempts and their provenance in the new
+plan. Each round receives that archive in its feedback. Previously tried
+graphs and identical emitted code are skipped before timing. Use `--rounds`
+to budget up to 32 calls and `--budget` to set a wall-clock limit of up to six
+hours. A proposed variant must still satisfy the same gates.
+
 A trusted renderer compiles proposals in the existing kernel frame. The runner skips duplicate source programs and duplicates of the emitted .text and .rodata, ignoring
 ELF metadata. Every timed candidate needs the nine-case identity panel
 within [0.95,1.05] before any A/B. The masked POPCNT screen runs its independent

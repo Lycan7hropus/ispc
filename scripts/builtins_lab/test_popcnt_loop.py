@@ -234,6 +234,39 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(self.state["rounds"][0]["variants"][0]["reason"], "previous emitted binary")
         screen.assert_not_called()
 
+    def test_archive_rejects_repeated_program_and_emission_before_timing(self):
+        program = alternate()
+        archived = loop.admit({"variants": [proposal(program)]}, 1)[0]
+        archived.update(verdict="no_gain", emission_sha=loop.digest("archived machine code"))
+        self.plan["archives"] = [dict(path="/prior", incumbent="seed", seed_program_sha="prior seed",
+                                      seed_emission="prior seed emission", rounds=[
+                                          dict(round=1, incumbent="seed", outcome="no_promotion", variants=[archived])])]
+        self.plan.update(screen={"cpu": 12}, host={}, research="")
+        self.state = loop.new_state(self.plan)
+        self.state["rounds"].append(dict(round=1, incumbent="seed", variants=[]))
+        packet = loop.feedback_packet(self.plan, self.plan["seed"], self.state["rounds"])
+        self.assertEqual(packet["archives"][0]["rounds"][0]["variants"][0]["program"], program)
+
+        duplicate_graph = loop.admit({"variants": [proposal(program)]}, 1)[0]
+        reordered = deepcopy(program)
+        reordered["ops"][3][0] = "srl64"
+        duplicate_code = loop.admit({"variants": [proposal(reordered)]}, 1)[0]
+        baseline = self.make_binary(self.path / "seed", self.plan["seed"], self.plan)
+
+        def same_emission(directory, graph, plan):
+            binary = self.make_binary(directory, graph, plan)
+            (directory / "emitted.bin").write_text('"archived machine code"')
+            return binary
+
+        with (patch.object(loop, "kernel_binary", side_effect=same_emission) as build,
+              patch.object(loop, "screen_trial") as timing):
+            loop.run_trial(self.path, self.state, duplicate_graph, self.plan, baseline)
+            loop.run_trial(self.path, self.state, duplicate_code, self.plan, baseline)
+        self.assertEqual(duplicate_graph["reason"], "archived program")
+        self.assertEqual(duplicate_code["reason"], "archived emitted binary")
+        build.assert_called_once()
+        timing.assert_not_called()
+
     def test_reject_native_text_and_invalid_arguments_before_compiling(self):
         program = alternate()
         program["ops"][0] = ["bytes", [0] * 15 + ["0); extern void injected();"]]
