@@ -82,15 +82,14 @@ def validate_policy(policy):
             raise ValueError('packet must be an absolute manifest path')
         if not isinstance(policy['packet_sha256'], str) or not re.fullmatch('[0-9a-f]{64}', policy['packet_sha256']):
             raise ValueError('packet_sha256 must pin the manifest')
-        if policy.get('type') != 'int64':
-            raise ValueError('initial fixture packet policy requires integer64')
     if 'official_popcnt' in policy and (type(policy['official_popcnt']) is not bool
                                         or (policy['official_popcnt'] and policy.get('protocol') != 'paired')):
         raise ValueError('official_popcnt must be a boolean and requires paired T1 when enabled')
     if not re.fullmatch('[0-9a-f]{40}', policy.get('baseline_revision', '')):
         raise ValueError('baseline_revision must be a full commit SHA')
-    if policy.get('type') not in ('int16', 'int64', 'double'):
-        raise ValueError('type must be int16, int64, or double')
+    types = ('int32', 'int64') if 'packet' in policy else ('int16', 'int64', 'double')
+    if policy.get('type') not in types:
+        raise ValueError('type must be one of ' + ', '.join(types))
     if type(policy.get('cpu')) is not int or policy['cpu'] not in os.sched_getaffinity(0):
         raise ValueError('cpu must be available to this process')
     if 'aa_recovery_cpu' in policy:
@@ -571,8 +570,11 @@ class Evaluation:
             self.report['status'] = 'failed'
             self.report['error'] = str(error)
             raise
+        except KeyboardInterrupt:
+            self.report['status'] = 'interrupted'
+            raise
         finally:
-            self.report['finished'] = True
+            self.report['finished'] = self.report['status'] != 'interrupted'
             self.save()
         return self.report
 

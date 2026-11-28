@@ -31,6 +31,8 @@ def load_queue(path):
         request_path, policy_path = (Path(job[field]) for field in ('request', 'policy'))
         request = json.loads(request_path.read_text())
         policy = json.loads(policy_path.read_text())
+        evaluate.validate_policy(policy)
+        evaluate.validate_request(request)
         packet_path = Path(policy['packet'])
         packet = fixture_packet.load(packet_path, policy['packet_sha256'])
         if job['cell'] != f'{packet["manifest"]["target"]}:{policy["type"]}':
