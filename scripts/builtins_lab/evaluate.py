@@ -195,8 +195,9 @@ class Evaluation:
         self.repo, self.llvm = Path(policy['repo']), Path(policy['llvm'])
         self.packet = (fixture_packet.load(policy['packet'], policy['packet_sha256'])
                        if 'packet' in policy else None)
-        if policy.get('official_popcnt') and self.packet['manifest']['name'] != 'popcnt_i64_avx2_v1':
-            raise ValueError('official_popcnt requires the AVX2 int64 POPCNT packet')
+        self.target = self.packet['manifest']['target'] if self.packet else 'avx2-i32x8'
+        if policy.get('official_popcnt') and self.packet['manifest']['name'] != official_popcnt.PACKETS.get((self.target, policy['type'])):
+            raise ValueError('official_popcnt requires a matching reviewed POPCNT packet')
         self.patch = self.out / 'candidate.patch'
         shutil.copyfile(request['patch'], self.patch)
         allowed = self.packet['manifest']['allowed_paths'] if self.packet else ALLOWED
@@ -282,7 +283,9 @@ class Evaluation:
 
     def save(self):
         self.report['build_environment'] = {'CPATH': '/usr/include/x86_64-linux-gnu'}
-        (self.out / 'evaluation.json').write_text(json.dumps(self.report, indent=2) + '\n')
+        draft = self.out / 'evaluation.json.tmp'
+        draft.write_text(json.dumps(self.report, indent=2) + '\n')
+        draft.replace(self.out / 'evaluation.json')
 
     def prepare(self):
         marker = self.home / 'worker.json'
@@ -344,11 +347,11 @@ class Evaluation:
         name = 'validate-builtin' if getattr(self, 'packet', None) else 'validate-shuffle'
         return self.out / f'{label}-validation' / name
 
-    def packet_command(self, compiler, validation, contexts, target='avx2-i32x8', compile_only=False):
+    def packet_command(self, compiler, validation, contexts, target=None, compile_only=False):
         command = ['python3', self.tools / 'fixture_packet.py', '--packet', self.tools / 'packet/packet.json',
                    '--ispc', compiler, '--cxx', self.llvm / 'clang++', '--build', self.build,
                    '--source-root', self.source, '--validation', validation, '--contexts', contexts,
-                   '--target', target, '--timeout', str(self.policy['timeout'])]
+                   '--target', target or self.target, '--timeout', str(self.policy['timeout'])]
         return command + (['--compile-only'] if compile_only else [])
 
     def fixtures(self, label, compiler):
@@ -391,9 +394,10 @@ class Evaluation:
         self.compile_candidate()
         self.fixtures('candidate', self.out / 'candidate-ispc')
         if self.packet:
-            self.stage('candidate-vnni-compile', self.packet_command(self.out / 'candidate-ispc',
-                self.out / 'candidate-vnni-unverified', self.out / 'candidate-vnni-contexts',
-                'avx2vnni-i32x8', True))
+            for inherited in fixture_packet.INHERITED_TARGETS[self.target]:
+                self.stage('candidate-vnni-compile', self.packet_command(self.out / 'candidate-ispc',
+                    self.out / 'candidate-vnni-unverified', self.out / 'candidate-vnni-contexts',
+                    inherited, True))
         else:
             self.stage('candidate-vnni-compile', ['python3', self.tools / 'validate_shuffle.py',
                 '--ispc', self.out / 'candidate-ispc', '--cxx', self.llvm / 'clang++',
@@ -412,7 +416,7 @@ class Evaluation:
             raise ValueError('no functional tests for the selected builtin family')
         self.report['functional_test_sha256'] = {str(p.relative_to(self.source)): runner.sha256(p) for p in tests}
         self.stage('candidate-functional', ['python3', self.source / 'scripts/run_tests.py',
-            '--target=avx2-i32x8', '--compiler=clang++',
+            '--target=' + self.target, '--compiler=clang++',
             '--jobs=' + str(self.policy['jobs']), '--non-interactive', *tests],
             timeout=self.policy['timeout'], environment={'ISPC_HOME': str(self.build / 'bin'),
                 'PATH': str(self.llvm) + os.pathsep + os.environ.get('PATH', '')})
@@ -518,6 +522,7 @@ class Evaluation:
                 self.source, self.build, self.llvm, self.home / 'baseline-ispc', self.out / 'candidate-ispc',
                 [self.oracle_binary(label) for label in ('baseline', 'candidate')], directory,
                 cpu=cpu, aa_recovery_cpu=recovery_cpu if recovery_cpu != cpu else None,
+                target=self.target, element_type=self.policy['type'],
                 min_gain=self.policy['min_gain'],
                 max_regression=self.policy['max_regression'], timeout=self.policy['timeout'])
         except Exception:
@@ -567,6 +572,7 @@ class Evaluation:
             self.report['error'] = str(error)
             raise
         finally:
+            self.report['finished'] = True
             self.save()
         return self.report
 

@@ -15,15 +15,22 @@ import run as runner
 
 
 TARGET = 'avx2-i32x8'
+PACKETS = {
+    (TARGET, 'int64'): 'popcnt_i64_avx2_v1',
+    ('avx512skx-x16', 'int32'): 'popcnt_i32_skx_x16_v1',
+    ('avx512skx-x16', 'int64'): 'popcnt_i64_skx_x16_v1',
+}
 CASES = sorted(f'popcnt_stdlib_{mode}_{width}_{mask}/8192'
                for mode in ('uniform', 'varying') for width in ('int32', 'int64')
                for mask in ('all', 'even'))
-CONTROLS = [case for case in CASES if '_varying_int64_' not in case]
 
 
 def evaluate(source, build, llvm, baseline, candidate, oracles, out, *,
              cpu, pairs=80, min_time=0.1, min_gain=0.03, max_regression=0.03, timeout=300,
-             aa_recovery_cpu=None):
+             aa_recovery_cpu=None, target=TARGET, element_type='int64'):
+    if (target, element_type) not in PACKETS:
+        raise ValueError('unsupported official POPCNT target/type')
+    controls = [case for case in CASES if f'_varying_{element_type}_' not in case]
     out.mkdir(parents=True, exist_ok=False)
     benchmark = source / 'benchmarks/01_trivial/03_popcnt'
     common = source / 'benchmarks/common.h'
@@ -35,7 +42,7 @@ def evaluate(source, build, llvm, baseline, candidate, oracles, out, *,
     inputs = [*sources, library, baseline, candidate, *oracles, cxx, nm]
     hashes = {str(path): runner.sha256(path) for path in inputs}
     commands = []
-    manifest = dict(target=TARGET, sha256=hashes, commands=commands)
+    manifest = dict(target=target, element_type=element_type, sha256=hashes, commands=commands)
     manifest_path = out / 'build.json'
 
     def stage(label, argv):
@@ -55,7 +62,7 @@ def evaluate(source, build, llvm, baseline, candidate, oracles, out, *,
         for label, compiler in (('baseline', baseline), ('candidate', candidate)):
             side = out / label
             side.mkdir()
-            stage(f'{label}-ispc', [compiler, sources[1], f'--target={TARGET}', '-O3', '--woff',
+            stage(f'{label}-ispc', [compiler, sources[1], f'--target={target}', '-O3', '--woff',
                                     '-h', side / '03_popcnt_ispc.h', '-o', side / 'callers.o'])
             binaries[label] = side / '03_popcnt'
         # Compile the same upstream C++ once. Both compilers must expose the same host ABI.
@@ -68,7 +75,7 @@ def evaluate(source, build, llvm, baseline, candidate, oracles, out, *,
             raise ValueError('stock and patched ISPC benchmark declarations differ')
         harness = out / 'harness.o'
         stage('harness', [cxx, '-O3', '-std=c++17', '-I', include, '-I', config.parent,
-                          '-I', out / 'baseline', f'-DBENCHMARKS_ISPC_TARGETS="{TARGET}"',
+                          '-I', out / 'baseline', f'-DBENCHMARKS_ISPC_TARGETS="{target}"',
                           '-DBENCHMARKS_ISPC_FLAGS="-O3 --woff"', '-c', sources[0], '-o', harness])
         layout = out / 'baseline-layout'
         layout.mkdir()
@@ -104,7 +111,7 @@ def evaluate(source, build, llvm, baseline, candidate, oracles, out, *,
     job = dict(hypothesis='Patched ISPC improves the official varying int64 POPCNT benchmark',
                baseline_revision=hashes[str(baseline)], candidate_revision=hashes[str(candidate)],
                cpu=cpu, pairs=pairs, min_time=min_time, min_gain=min_gain, max_regression=max_regression,
-               timeout=timeout, metric='cpu_time', expected_cases=CASES, control_cases=CONTROLS,
+               timeout=timeout, metric='cpu_time', expected_cases=CASES, control_cases=controls,
                filter='^(' + '|'.join(re.escape(case) for case in CASES) + ')$',
                checks=[[str(oracle)] for oracle in oracles],
                **{label: str(binary) for label, binary in binaries.items()})

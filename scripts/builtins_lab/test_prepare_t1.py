@@ -291,6 +291,7 @@ class PreparationTests(unittest.TestCase):
             directory=t.out/f'{label}-contexts';directory.mkdir()
             for name in ['contexts.ispc','contexts.cpp']: (directory/name).write_text(name)
         t.llvm=self.root/'llvm'
+        t.target='avx2-i32x8'
         t.compile_candidate=mock.Mock(side_effect=lambda:self.events.append('compile'))
         t.fixtures=mock.Mock(side_effect=lambda *args:self.events.append('fixtures'))
         t.packet_command=mock.Mock(return_value=['compile-only-command'])

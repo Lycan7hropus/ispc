@@ -500,6 +500,26 @@ For manual review of the mechanically generated patch, use
 --output NEW_DIR`. It writes a scoped patch and a request for `evaluate.py`.
 Use the evaluator result to decide whether to keep the patch.
 
+### Sequential POPCNT target/type evaluations
+
+Generate a frozen SKX x16 queue from an existing paired evaluator policy and the
+archived vector-ctpop seed (LLVM IR with both builtin definitions):
+
+```bash
+python3 scripts/builtins_lab/popcnt_skx.py --policy BASE_POLICY.json \
+  --seed SKX_SEED.ll --output CAMPAIGN --cpu 4 --recovery-cpu 2
+python3 scripts/builtins_lab/evaluate_queue.py CAMPAIGN/queue.json --output CAMPAIGN/results
+```
+
+The generator creates separate `int32` and `int64` patches, caller fixtures and
+oracles. Each oracle covers all 65,536 runtime masks on the 16-lane target.
+The queue uses the same correctness, assembly, stock timing, confirmation and
+official benchmark gates as the paired evaluator. The other element type and
+uniform calls are controls. The second cell starts automatically even if the
+first fails a gate. See `results/state.json` for both verdicts and report paths.
+Run the same command to resume an interrupted queue. Completed cells are
+reused with matching input hashes, and any interrupted attempt is retained.
+
 ### Automatic proposal dispatch
 
 Use `--backend openbot-webhook --proposal-webhook ROUTE` when running a new

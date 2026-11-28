@@ -13,6 +13,8 @@ import sys
 
 import run as runner
 
+INHERITED_TARGETS = {'avx2-i32x8': ('avx2vnni-i32x8',), 'avx512skx-x16': ()}
+
 SOURCE_NAMES = {'oracle.ispc', 'oracle.cpp', 'contexts.ispc', 'contexts.cpp', 'config.h'}
 FIELDS = {'schema', 'name', 'target', 'allowed_paths', 'sources', 'cases',
           'discovery_cases', 'functional_globs', 'benchmark_header', 'oracle_header'}
@@ -32,7 +34,7 @@ def load(path, expected_sha256=None):
     if expected_sha256 is not None and digest != expected_sha256:
         raise ValueError('fixture packet manifest hash mismatch')
     manifest = json.loads(raw)
-    if set(manifest) != FIELDS or manifest['schema'] != 1 or manifest['target'] != 'avx2-i32x8':
+    if set(manifest) != FIELDS or manifest['schema'] != 1 or manifest['target'] not in INHERITED_TARGETS:
         raise ValueError('unsupported fixture packet schema/target')
     if not isinstance(manifest['name'], str) or not re.fullmatch('[a-zA-Z0-9_-]+', manifest['name']):
         raise ValueError('invalid fixture packet name')
@@ -76,10 +78,12 @@ def freeze(packet, destination):
 
 
 def compile_packet(packet_path, ispc, cxx, build, source_root, validation, contexts,
-                   timeout=300, target='avx2-i32x8', compile_only=False):
+                   timeout=300, target=None, compile_only=False):
     packet = load(packet_path)
     manifest = packet['manifest']
-    if target not in ('avx2-i32x8', 'avx2vnni-i32x8'):
+    parent = manifest['target']
+    target = parent if target is None else target
+    if target != parent and target not in INHERITED_TARGETS[parent]:
         raise ValueError('unsupported packet compilation target')
     if target != manifest['target'] and not compile_only:
         raise ValueError('inherited target is compile-only')
@@ -117,7 +121,8 @@ def compile_packet(packet_path, ispc, cxx, build, source_root, validation, conte
                     '-h', directory / header], directory)
             command(stem + '-assembly', [*base, '--emit-asm', '-o', directory / (stem + '.s')], directory)
             command(stem + '-ir', [*base, '--emit-llvm-text', '-o', directory / (stem + '.ll')], directory)
-        command('oracle-link', [cxx, '-std=c++17', '-O2', '-g', '-mavx2',
+        oracle_flags = ['-mno-popcnt'] if parent == 'avx512skx-x16' else []
+        command('oracle-link', [cxx, '-std=c++17', '-O2', '-g', '-mavx2', *oracle_flags,
             validation / 'oracle.cpp', validation / 'oracle.o', '-I' + str(validation),
             '-o', validation / 'validate-builtin'], validation)
         command('contexts-link', [cxx, '-std=c++17', '-O2', '-g', '-mavx2',
@@ -147,7 +152,7 @@ def main():
     for name in ('packet', 'ispc', 'cxx', 'build', 'source-root', 'validation', 'contexts'):
         parser.add_argument('--' + name, required=True, type=Path)
     parser.add_argument('--timeout', type=int, default=300)
-    parser.add_argument('--target', default='avx2-i32x8')
+    parser.add_argument('--target')
     parser.add_argument('--compile-only', action='store_true')
     args = parser.parse_args()
     try:
