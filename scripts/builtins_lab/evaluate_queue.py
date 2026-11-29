@@ -5,12 +5,16 @@
 import argparse
 import fcntl
 import json
+import re
+import subprocess
+from collections import Counter
 from pathlib import Path
 import sys
 
 from audit_popcnt_codegen import caller_instructions
 import evaluate
 import fixture_packet
+import official_popcnt
 import run
 
 
@@ -29,7 +33,7 @@ def pinned_request(path, inputs):
     return request
 
 
-def archive_report(path, request, policy, inputs):
+def archive_report(path, request, policy, inputs, label='seed'):
     path = Path(path)
     report = json.loads(path.read_text())
     if (not report.get('finished') or not report.get('source_restored') or report['policy'] != policy
@@ -40,6 +44,14 @@ def archive_report(path, request, policy, inputs):
         if 'report' in report.get(stage, {}):
             evidence = Path(report[stage]['report'])
             inputs[str(evidence)] = run.sha256(evidence)
+            if stage == 'official_popcnt':
+                recorded = json.loads(evidence.read_text())
+                for side in ('baseline', 'candidate'):
+                    binary = Path(recorded['job'][side])
+                    digest = run.sha256(binary)
+                    if digest != recorded['binaries'][side]:
+                        raise ValueError(f'{binary}: archived official benchmark changed')
+                    inputs[str(binary)] = digest
     for side in ('baseline', 'candidate'):
         asm = path.parent / f'{side}-contexts/contexts.s'
         binary = path.parent / f'{side}-contexts/builtin-contexts'
@@ -49,18 +61,31 @@ def archive_report(path, request, policy, inputs):
             if digest != meta['artifacts_sha256'][str(file)]:
                 raise ValueError(f'{file}: archived artifact changed')
             inputs[str(file)] = digest
-    return dict(status=report['status'], report=str(path), variant='seed', archived=True)
+    return dict(status=report['status'], report=str(path), variant=label, archived=True)
+
+
+RECOVERABLE_REGRESSION = ('regression', 'control_moved')
+
+
+def official_instructions(objdump, binary, caller):
+    output = subprocess.check_output([objdump, '--no-show-raw-insn',
+                                      '--disassemble-symbols=' + caller, binary],
+                                     text=True, timeout=30)
+    if f'<{caller}>:' not in output:
+        raise ValueError(f'{caller}: missing official POPCNT disassembly')
+    return dict(sorted(Counter(re.findall(r'^\s*[0-9a-f]+:\s+([a-z][a-z0-9]+)\b', output, re.M)).items()))
 
 
 def regression_feedback(attempt, cases):
     path = Path(attempt['report'])
     report = json.loads(path.read_text())
     phase = next((stage for stage in ('discovery', 'confirmation', 'official_popcnt')
-                  if report.get(stage, {}).get('status') == 'regression'), None)
+                  if report.get(stage, {}).get('status') in RECOVERABLE_REGRESSION), None)
     if phase is None:
         return None
     evidence = Path(report[phase]['report'])
-    rows = json.loads(evidence.read_text())['cases']
+    stage_report = json.loads(evidence.read_text())
+    rows = stage_report['cases']
     failures = {row['name']: row for row in rows if row['status'] == 'regression'}
     if not failures or not failures.keys() <= cases.keys():
         return None
@@ -68,8 +93,11 @@ def regression_feedback(attempt, cases):
     for name, row in failures.items():
         caller = cases[name]
         data = dict(caller=caller, ratio=row['trimmed_mean_ratio'], ci95=row['ci95'])
-        # Official symbols are found in callers.o rather than this fixture.
-        if phase != 'official_popcnt':
+        if phase == 'official_popcnt':
+            objdump = Path(report['policy']['llvm']) / 'llvm-objdump'
+            data['instructions'] = {side: official_instructions(objdump, stage_report['job'][side], caller)
+                                    for side in ('baseline', 'candidate')}
+        else:
             data['instructions'] = {side: caller_instructions(path.parent / f'{side}-contexts/contexts.s', [caller])[caller]
                                     for side in ('baseline', 'candidate')}
         result['regressions'][name] = data
@@ -100,7 +128,7 @@ def load_queue(path):
         if fallback:
             cases = fallback['cases']
             if (not cases or not isinstance(cases, dict)
-                    or any(case not in packet['manifest']['cases'] or not caller.isidentifier()
+                    or any(case not in set(packet['manifest']['cases']) | set(official_popcnt.CASES) or not caller.isidentifier()
                            for case, caller in cases.items())):
                 raise ValueError('fallback cases must name benchmark cases and their caller symbols')
             alternatives = fallback['requests']
@@ -110,8 +138,21 @@ def load_queue(path):
             patches = [inputs[item['patch']] for item in [request, *job['on_regression']['requests']]]
             if len(set(patches)) != len(patches):
                 raise ValueError('fallback patch duplicates an earlier patch')
+        archive_paths = job.get('prior_reports', {})
         if 'prior_report' in job:
-            job['archive'] = archive_report(job['prior_report'], request, policy, inputs)
+            if archive_paths:
+                raise ValueError('use prior_report or prior_reports, not both')
+            archive_paths = {'seed': job['prior_report']}
+        variants = {'seed': request}
+        variants.update({f'fallback-{i}': alt
+                         for i, alt in enumerate(job.get('on_regression', {}).get('requests', []), 1)})
+        if not archive_paths.keys() <= variants.keys():
+            raise ValueError('archived attempt has no matching variant')
+        if list(archive_paths) != list(variants)[:len(archive_paths)]:
+            raise ValueError('archive must cover a contiguous prefix of attempts in order')
+        if archive_paths:
+            job['archives'] = [archive_report(item, variants[label], policy, inputs, label)
+                               for label, item in archive_paths.items()]
         contents.append((job, request, policy))
     return contents, inputs
 
@@ -134,8 +175,8 @@ def run_queue(queue, output):
         for index, (job, request, policy) in enumerate(jobs, 1):
             name = job['cell']
             attempts = state['cells'].setdefault(name, [])
-            if not attempts and 'archive' in job:
-                attempts.append(job['archive'])
+            if not attempts:
+                attempts.extend(job.get('archives', []))
                 save(state_path, state)
             fallback = job.get('on_regression', {})
             variants = [request, *fallback.get('requests', [])]
@@ -154,8 +195,8 @@ def run_queue(queue, output):
                 if variant:
                     terminal = [item for item in attempts if item['status'] not in ('interrupted', 'running')]
                     last = terminal[-1]
-                    source = next((item for item in reversed(terminal) if item['status'] == 'regression'), None)
-                    if last['status'] not in ('regression', 'duplicate_emission') or source is None:
+                    source = next((item for item in reversed(terminal) if item['status'] in RECOVERABLE_REGRESSION), None)
+                    if last['status'] not in (*RECOVERABLE_REGRESSION, 'duplicate_emission') or source is None:
                         break
                     feedback = regression_feedback(source, fallback['cases'])
                     if not feedback:

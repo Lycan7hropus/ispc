@@ -30,7 +30,10 @@ def evaluate(source, build, llvm, baseline, candidate, oracles, out, *,
              aa_recovery_cpu=None, target=TARGET, element_type='int64'):
     if (target, element_type) not in PACKETS:
         raise ValueError('unsupported official POPCNT target/type')
-    controls = [case for case in CASES if f'_varying_{element_type}_' not in case]
+    # The varying int64 workload starts with int64 and then calls int32 seven times.
+    # Its movement cannot promote an int32 patch, but a slowdown blocks the patch.
+    mixed = [case for case in CASES if element_type == 'int32' and '_varying_int64_' in case]
+    controls = [case for case in CASES if f'_varying_{element_type}_' not in case and case not in mixed]
     out.mkdir(parents=True, exist_ok=False)
     benchmark = source / 'benchmarks/01_trivial/03_popcnt'
     common = source / 'benchmarks/common.h'
@@ -115,6 +118,8 @@ def evaluate(source, build, llvm, baseline, candidate, oracles, out, *,
                filter='^(' + '|'.join(re.escape(case) for case in CASES) + ')$',
                checks=[[str(oracle)] for oracle in oracles],
                **{label: str(binary) for label, binary in binaries.items()})
+    if mixed:
+        job['regression_only_cases'] = mixed
     if aa_recovery_cpu is not None:
         job['aa_recovery_cpu'] = aa_recovery_cpu
     (out / 'job.json').write_text(json.dumps(job, indent=2) + '\n')

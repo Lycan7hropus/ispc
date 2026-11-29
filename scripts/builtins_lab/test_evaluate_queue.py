@@ -32,7 +32,7 @@ class QueueTests(unittest.TestCase):
             out = Path(tmp)
             archive = dict(status='regression', report=str(out / 'archive.json'), variant='seed', archived=True)
             fallback = dict(cases={'official_even/1': 'official_even'}, requests=[{'patch': 'madd.patch'}])
-            job = ({'cell': 'int32', 'worker': 'bench', 'archive': archive, 'on_regression': fallback}, {}, {})
+            job = ({'cell': 'int32', 'worker': 'bench', 'archives': [archive], 'on_regression': fallback}, {}, {})
             with patch.object(evaluate_queue, 'load_queue', return_value=([job], {})), \
                     patch.object(evaluate_queue, 'regression_feedback', return_value={'regressions': {'official_even/1': {}}}), \
                     patch.object(evaluate_queue.evaluate, 'Evaluation') as evaluator:
@@ -43,6 +43,24 @@ class QueueTests(unittest.TestCase):
                 self.assertEqual(evaluator.call_args.args[1], {'patch': 'madd.patch'})
                 self.assertEqual([x['status'] for x in state['cells']['int32']], ['regression', 'confirmed_for_review'])
                 self.assertTrue((out / '01-fallback-1-feedback.json').is_file())
+
+    def test_archived_mixed_regression_selects_second_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            archived = [dict(status=status, report=str(out / f'{variant}.json'), variant=variant, archived=True)
+                        for variant, status in (('seed', 'regression'), ('fallback-1', 'control_moved'))]
+            fallback = dict(cases={'mixed/8192': 'official_mixed'},
+                            requests=[{'patch': 'madd.patch'}, {'patch': 'static-mask.patch'}])
+            job = ({'cell': 'int32', 'worker': 'bench', 'archives': archived, 'on_regression': fallback}, {}, {})
+            with patch.object(evaluate_queue, 'load_queue', return_value=([job], {})), \
+                    patch.object(evaluate_queue, 'regression_feedback', return_value={'phase': 'official_popcnt'}) as feedback, \
+                    patch.object(evaluate_queue.evaluate, 'Evaluation') as evaluator:
+                evaluator.return_value.evaluate.return_value = {'status': 'confirmed_for_review'}
+                state = evaluate_queue.run_queue(out / 'queue.json', out)
+                feedback.assert_called_once_with(archived[-1], fallback['cases'])
+                self.assertEqual(evaluator.call_count, 1)
+                self.assertEqual(evaluator.call_args.args[1], {'patch': 'static-mask.patch'})
+                self.assertEqual(state['cells']['int32'][-1]['variant'], 'fallback-2')
 
     def test_resume_recovers_report_written_before_queue_checkpoint(self):
         jobs = [({'cell': 'int32', 'worker': 'bench'}, {}, {})]

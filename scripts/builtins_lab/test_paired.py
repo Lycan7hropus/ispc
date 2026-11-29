@@ -36,6 +36,17 @@ Path(out).write_text(json.dumps(dict(context={{}}, benchmarks=rows)))
 '''
 
 
+class MixedWorkloadTests(unittest.TestCase):
+    def test_mixed_case_can_veto_but_cannot_promote(self):
+        rows = [dict(name='int32', status='inconclusive'),
+                dict(name='mixed', status='improvement')]
+        self.assertEqual(paired.overall(rows, [], ['mixed']), 'no_material_improvement')
+        rows[0]['status'] = 'improvement'
+        self.assertEqual(paired.overall(rows, [], ['mixed']), 'candidate_for_confirmation')
+        rows[1]['status'] = 'regression'
+        self.assertEqual(paired.overall(rows, [], ['mixed']), 'regression')
+
+
 class PairedTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()

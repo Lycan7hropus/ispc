@@ -35,7 +35,8 @@ def control(queue, output, start):
             str(queue), '--output', str(output)]
     planned = {}
     for job in json.loads(queue.read_text()):
-        archive = job.get('prior_report')
+        archives = job.get('prior_reports', {})
+        archive = list(archives.values())[-1] if archives else job.get('prior_report')
         planned[job['cell']] = json.loads(Path(archive).read_text())['status'] if archive else 'pending'
     if not start:
         return status(output, planned, argv)

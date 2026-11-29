@@ -72,6 +72,9 @@ def validate(job, thresholds):
     controls = job.get('control_cases', [])
     if not isinstance(controls, list) or not set(controls) <= set(cases):
         raise ValueError('control_cases must be a subset of expected_cases')
+    guard = job.get('regression_only_cases', [])
+    if not isinstance(guard, list) or not set(guard) <= set(cases) - set(controls):
+        raise ValueError('regression_only_cases must be benchmark cases outside control_cases')
     if not isinstance(job.get('checks'), list) or not job['checks']:
         raise ValueError('at least one correctness check command is required')
     labels = ('baseline', 'candidate') + (() if thresholds else ('layout_baseline',))
@@ -138,13 +141,13 @@ def verdict(summary, threshold):
     return 'inconclusive'
 
 
-def overall(rows, controls):
+def overall(rows, controls, regression_only=()):
     states = {row['name']: row['status'] for row in rows}
     if any(state == 'regression' for name, state in states.items() if name not in controls):
         return 'regression'
     if any(states[name] != 'inconclusive' for name in controls):
         return 'control_moved'
-    if 'improvement' in states.values():
+    if any(state == 'improvement' for name, state in states.items() if name not in regression_only):
         return 'candidate_for_confirmation'
     return 'no_material_improvement'
 
@@ -223,7 +226,8 @@ def experiment(job, out, thresholds=None):
                                  status=verdict(summary, thresholds[case]),
                                  control=case in job.get('control_cases', []), **summary))
             verify_binaries()
-            report.update(cases=rows, status=overall(rows, job.get('control_cases', [])))
+            report.update(cases=rows, status=overall(rows, job.get('control_cases', []),
+                                                     job.get('regression_only_cases', [])))
         except Exception as error:
             report.update(status='failed', error=str(error))
             raise

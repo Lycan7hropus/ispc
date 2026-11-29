@@ -534,6 +534,12 @@ python3 scripts/builtins_lab/queue_control.py start CAMPAIGN/queue.json --output
 python3 scripts/builtins_lab/queue_control.py status CAMPAIGN/queue.json --output CAMPAIGN/results
 ```
 
+A continuation checks the earlier patch, policy and compiled artifacts before
+importing completed attempts. An official mixed int64/int32 workload can reject
+an int32 change if it slows down. Its improvement does not promote that patch.
+For a stable OpenBot entry point, give the generator `--activate /path/to/current`
+and point the workflow at `current/queue.json` and `current/results`.
+
 The start command is idempotent while the queue runs and after it completes.
 It runs independently of the launching chat. The status command reads the
 controller and queue state without starting any work.

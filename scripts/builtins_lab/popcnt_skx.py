@@ -21,6 +21,11 @@ TYPES = ('int32', 'int64')
 BUILTIN = f'builtins/target-{TARGET}.ll'
 LIT = 'tests/lit-tests/3615.ispc'
 CASE_FILE = 'packet.json'
+SKX_INT32_RECOVERY = {
+    'official_even/min_time:0.100': 'official_even',
+    'popcnt_stdlib_varying_int32_even/8192': 'popcnt_varying_int32_even',
+    'popcnt_stdlib_varying_int64_even/8192': 'popcnt_varying_int64_even',
+}
 
 
 def write_json(path, value):
@@ -232,7 +237,7 @@ def add_fallbacks(out, job, policy):
         request = out / (name + '-request.json')
         write_json(request, dict(patch=str(patch), hypothesis=hypothesis))
         requests.append(str(request))
-    job['on_regression'] = dict(cases={'official_even/min_time:0.100': 'official_even'}, requests=requests)
+    job['on_regression'] = dict(cases=SKX_INT32_RECOVERY, requests=requests)
 
 
 def continue_campaign(previous, out):
@@ -243,11 +248,25 @@ def continue_campaign(previous, out):
         raise ValueError('previous SKX queue has not completed')
     out.mkdir()
     for job in jobs:
-        result = state['cells'][job['cell']][-1]
-        job['prior_report'] = result['report']
+        job.pop('prior_report', None)
+        job['prior_reports'] = {attempt.get('variant', 'seed'): attempt['report']
+                                for attempt in state['cells'][job['cell']]
+                                if attempt['status'] not in ('interrupted', 'running')}
         if job['cell'] == f'{TARGET}:int32':
-            add_fallbacks(out, job, json.loads(Path(job['policy']).read_text()))
+            if 'on_regression' in job:
+                job['on_regression']['cases'] = SKX_INT32_RECOVERY
+            else:
+                add_fallbacks(out, job, json.loads(Path(job['policy']).read_text()))
     write_json(out / 'queue.json', jobs)
+
+
+def activate(out, link):
+    link = link.absolute()
+    if link.exists() and not link.is_symlink():
+        raise ValueError(f'{link}: refusing to replace a regular file or directory')
+    pending = link.with_name(link.name + '.new')
+    pending.symlink_to(out, target_is_directory=True)
+    pending.replace(link)
 
 
 def main():
@@ -256,6 +275,7 @@ def main():
     parser.add_argument('--policy', type=Path, help='existing paired evaluator policy to inherit')
     parser.add_argument('--seed', type=Path, help='archived SKX vector ctpop candidate LLVM IR')
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--activate', type=Path, help='update a stable symbolic link for the active queue')
     parser.add_argument('--cpu', type=int)
     parser.add_argument('--recovery-cpu', type=int)
     args = parser.parse_args()
@@ -264,6 +284,8 @@ def main():
         if any(value is not None for value in (args.policy, args.seed, args.cpu, args.recovery_cpu)):
             parser.error('--continue-results reuses the archived policy, seed and CPUs')
         continue_campaign(args.continue_results, out)
+        if args.activate:
+            activate(out, args.activate)
         return
     if any(value is None for value in (args.policy, args.seed, args.cpu, args.recovery_cpu)):
         parser.error('new campaign requires --policy, --seed, --cpu and --recovery-cpu')
@@ -292,6 +314,8 @@ def main():
             add_fallbacks(cell, job, json.loads(policy.read_text()))
         jobs.append(job)
     write_json(out / 'queue.json', jobs)
+    if args.activate:
+        activate(out, args.activate)
 
 
 if __name__ == '__main__':
