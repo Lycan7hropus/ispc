@@ -15,8 +15,8 @@ from evaluate_queue import load_queue, save
 def status(output, planned, argv):
     state_file = output / 'state.json'
     raw = json.loads(state_file.read_text()) if state_file.exists() else {'cells': {}}
-    cells = {name: raw['cells'][name][-1]['status'] if raw['cells'].get(name) else 'pending'
-             for name in planned}
+    cells = dict(planned)
+    cells.update({name: attempts[-1]['status'] for name, attempts in raw['cells'].items() if attempts})
     process_file = output / 'controller.json'
     running = False
     if process_file.is_file():
@@ -33,7 +33,10 @@ def status(output, planned, argv):
 def control(queue, output, start):
     argv = [sys.executable, '-u', str(Path(__file__).with_name('evaluate_queue.py')),
             str(queue), '--output', str(output)]
-    planned = [job['cell'] for job in json.loads(queue.read_text())]
+    planned = {}
+    for job in json.loads(queue.read_text()):
+        archive = job.get('prior_report')
+        planned[job['cell']] = json.loads(Path(archive).read_text())['status'] if archive else 'pending'
     if not start:
         return status(output, planned, argv)
     output.mkdir(parents=True, exist_ok=True)
