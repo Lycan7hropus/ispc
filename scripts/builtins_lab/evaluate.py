@@ -535,6 +535,27 @@ class Evaluation:
                    for row in result.get('cases', [])])
         return result['status']
 
+    def replay_emission(self, trial):
+        image = self.out / f'{trial[0]}-emission.bin'
+        self.stage(f'{trial[0]}-emission', [self.llvm / 'llvm-objcopy', '-O', 'binary',
+            '--only-section=.text', '--only-section=.rodata', trial[1], image])
+        if not image.stat().st_size:
+            raise ValueError('benchmark emitted no executable image')
+        return runner.sha256(image)
+
+    def check_prior_emissions(self):
+        archives = getattr(self, 'prior_evaluations', ())
+        if not archives:
+            return None
+        trials = [('baseline', self.benchmark_binary('baseline')),
+                  ('candidate', self.benchmark_binary('candidate'))]
+        for index, path in enumerate(archives, 1):
+            trials.append((f'prior-{index}', path.parent / 'candidate-contexts/builtin-contexts'))
+        hashes = {label: self.replay_emission((label, binary)) for label, binary in trials}
+        self.report['emission_sha256'] = hashes
+        other = {label for label, value in hashes.items() if label != 'candidate' and value == hashes['candidate']}
+        return sorted(other) or None
+
     def evaluate(self):
         official = getattr(self, 'policy', {}).get('official_popcnt', False)
         if official:
@@ -550,7 +571,10 @@ class Evaluation:
                         self.report['caller_assembly_sha256'] = {
                             label: runner.sha256(self.out / f'{label}-contexts/contexts.s')
                             for label in ('baseline', 'candidate')}
-                    if len(set(self.report['caller_assembly_sha256'].values())) == 1:
+                        duplicates = self.check_prior_emissions()
+                    if duplicates:
+                        self.report.update(status='duplicate_emission', duplicates=duplicates)
+                    elif len(set(self.report['caller_assembly_sha256'].values())) == 1:
                         self.report['status'] = 'no_material_improvement'
                         self.report['reason'] = 'No change in final caller assembly; no speedup claimed'
                     else:

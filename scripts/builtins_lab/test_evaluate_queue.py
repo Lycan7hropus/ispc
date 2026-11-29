@@ -27,6 +27,23 @@ class QueueTests(unittest.TestCase):
                 self.assertEqual(state['cells']['int32'][0]['status'], 'aa_gate_failed')
                 self.assertEqual(state['cells']['int64'][0]['status'], 'confirmed_for_review')
 
+    def test_archived_regression_runs_fallback_without_repeating_seed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            archive = dict(status='regression', report=str(out / 'archive.json'), variant='seed', archived=True)
+            fallback = dict(cases={'official_even/1': 'official_even'}, requests=[{'patch': 'madd.patch'}])
+            job = ({'cell': 'int32', 'worker': 'bench', 'archive': archive, 'on_regression': fallback}, {}, {})
+            with patch.object(evaluate_queue, 'load_queue', return_value=([job], {})), \
+                    patch.object(evaluate_queue, 'regression_feedback', return_value={'regressions': {'official_even/1': {}}}), \
+                    patch.object(evaluate_queue.evaluate, 'Evaluation') as evaluator:
+                evaluator.return_value.evaluate.return_value = {'status': 'confirmed_for_review'}
+                state = evaluate_queue.run_queue(out / 'queue.json', out)
+                self.assertEqual(state, evaluate_queue.run_queue(out / 'queue.json', out))
+                self.assertEqual(evaluator.call_count, 1)
+                self.assertEqual(evaluator.call_args.args[1], {'patch': 'madd.patch'})
+                self.assertEqual([x['status'] for x in state['cells']['int32']], ['regression', 'confirmed_for_review'])
+                self.assertTrue((out / '01-fallback-1-feedback.json').is_file())
+
     def test_resume_recovers_report_written_before_queue_checkpoint(self):
         jobs = [({'cell': 'int32', 'worker': 'bench'}, {}, {})]
         with tempfile.TemporaryDirectory() as tmp:

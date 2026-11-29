@@ -520,6 +520,24 @@ first fails a gate. See `results/state.json` for both verdicts and report paths.
 Run the same command to resume an interrupted queue. Completed cells are
 reused with matching input hashes, and any interrupted attempt is retained.
 
+A matching candidate regression (currently the SKX x16 `int32` nested
+constant-mask caller) writes a feedback JSON with the timings and instruction
+counts, then tries one or two frozen fallback patches. The queue checks candidate
+machine code against stock and prior attempts before timing. A failed stock
+stability check still follows the existing bounded CPU recovery policy.
+
+To continue a previous SKX queue without running its completed jobs again:
+
+```bash
+python3 scripts/builtins_lab/popcnt_skx.py --continue-results OLD/results --output CAMPAIGN
+python3 scripts/builtins_lab/queue_control.py start CAMPAIGN/queue.json --output CAMPAIGN/results
+python3 scripts/builtins_lab/queue_control.py status CAMPAIGN/queue.json --output CAMPAIGN/results
+```
+
+The start command is idempotent while the queue runs and after it completes.
+It runs independently of the launching chat. The status command reads the
+controller and queue state without starting any work.
+
 ### Automatic proposal dispatch
 
 Use `--backend openbot-webhook --proposal-webhook ROUTE` when running a new

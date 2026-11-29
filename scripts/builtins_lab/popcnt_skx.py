@@ -123,19 +123,23 @@ def stock_file(policy, path):
                                     f'{policy["baseline_revision"]}:{path}'], text=True)
 
 
-def write_patch(out, policy, archived, element_type):
+def seed_ir(archived, element_type):
     bits = element_type.removeprefix('int')
     declaration = re.search(rf'^declare .*@llvm.ctpop.TYPE_SUFFIX\(i{bits}\).*$', archived, re.M)
     definition = re.search(rf'^define [^\n]*@__popcnt_int{bits}_varying\(.*?^\}}', archived, re.M | re.S)
     if not declaration or not definition:
         raise ValueError(f'archived vector POPCNT is missing the {element_type} implementation')
     # Use a line-bounded declaration/definition anchor so the two types stay isolated.
-    body = declaration.group() + '\n\n' + definition.group() + '\n'
+    return declaration.group() + '\n\n' + definition.group() + '\n'
+
+
+def write_patch(out, policy, body, element_type, comment, intrinsic):
+    bits = element_type.removeprefix('int')
     before = stock_file(policy, BUILTIN)
     anchor = ';; dot product\n\n'
     if before.count(anchor) != 1 or f'@__popcnt_int{bits}_varying(' in before:
         raise ValueError('stock SKX builtin changed; review the seed and insertion point')
-    after = before.replace(anchor, anchor + ';; Varying POPCNT uses the same vector intrinsic as wider SKX targets.\n' + body + '\n')
+    after = before.replace(anchor, anchor + ';; ' + comment + '\n' + body + '\n')
     old_test = stock_file(policy, LIT)
     check = 'CHECK_SKX_X16'
     run = (f'// RUN: %{{ispc}} --emit-llvm-text -O3 --enable-llvm-intrinsics --target={TARGET} %s -o -'
@@ -143,21 +147,126 @@ def write_patch(out, policy, archived, element_type):
     suffix = 'vyi' if element_type == 'int32' else 'vyI'
     signature = ('varying int popcnt_ispc_32(' if element_type == 'int32' else 'varying int64 popcnt_ispc_64(')
     lit = run + old_test.replace(signature, f'// {check}-LABEL: @popcnt_ispc_{bits}___{suffix}\n'
-                                  f'// {check}: call{{{{.*}}}}<16 x i{bits}> @llvm.ctpop.v16i{bits}\n' + signature)
+                                  f'// {check}: call{{{{.*}}}}<16 x i{bits}> @{intrinsic}\n' + signature)
     out.write_text(''.join(line for name, stock, candidate in ((BUILTIN, before, after), (LIT, old_test, lit))
                            for line in difflib.unified_diff(stock.splitlines(keepends=True),
                                candidate.splitlines(keepends=True), f'a/{name}', f'b/{name}')))
 
 
+
+def vector_constant(width, kind, values):
+    return '<' + ', '.join(f'{kind} {v}' for v in values * (width // len(values))) + '>'
+
+
+def madd_ir():
+    nibbles = vector_constant(64, 'i8', [15])
+    lut = vector_constant(64, 'i8', [i.bit_count() for i in range(16)])
+    ones8 = vector_constant(64, 'i8', [1])
+    ones16 = vector_constant(32, 'i16', [1])
+    shift = vector_constant(16, 'i32', [4])
+    return f"""declare <64 x i8> @llvm.x86.avx512.pshuf.b.512(<64 x i8>, <64 x i8>) nounwind readnone
+declare <32 x i16> @llvm.x86.avx512.pmaddubs.w.512(<64 x i8>, <64 x i8>) nounwind readnone
+declare <16 x i32> @llvm.x86.avx512.pmaddw.d.512(<32 x i16>, <32 x i16>) nounwind readnone
+
+define <WIDTH x i32> @__popcnt_int32_varying(<WIDTH x i32> %v, <WIDTH x MASK> %mask) nounwind readnone alwaysinline {{
+  %shifted = lshr <16 x i32> %v, {shift}
+  %rawlo = bitcast <16 x i32> %v to <64 x i8>
+  %rawhi = bitcast <16 x i32> %shifted to <64 x i8>
+  %lo = and <64 x i8> %rawlo, {nibbles}
+  %hi = and <64 x i8> %rawhi, {nibbles}
+  %countlo = call <64 x i8> @llvm.x86.avx512.pshuf.b.512(<64 x i8> {lut}, <64 x i8> %lo)
+  %counthi = call <64 x i8> @llvm.x86.avx512.pshuf.b.512(<64 x i8> {lut}, <64 x i8> %hi)
+  %bytes = add <64 x i8> %countlo, %counthi
+  %pairs = call <32 x i16> @llvm.x86.avx512.pmaddubs.w.512(<64 x i8> %bytes, <64 x i8> {ones8})
+  %counts = call <16 x i32> @llvm.x86.avx512.pmaddw.d.512(<32 x i16> %pairs, <32 x i16> {ones16})
+  %masked = select <16 x i1> %mask, <16 x i32> %counts, <16 x i32> zeroinitializer
+  ret <16 x i32> %masked
+}}
+"""
+
+
+def static_mask_ir():
+    lines = []
+    vector = 'poison'
+    for lane in range(LANES):
+        lines += [f'  %x{lane} = extractelement <16 x i32> %v, i32 {lane}',
+                  f'  %c{lane} = call i32 @llvm.ctpop.i32(i32 %x{lane})',
+                  f'  %s{lane} = insertelement <16 x i32> {vector}, i32 %c{lane}, i32 {lane}']
+        vector = f'%s{lane}'
+    return """declare i1 @llvm.is.constant.v16i1(<16 x i1>)
+declare i32 @llvm.ctpop.i32(i32) nounwind readnone
+declare <16 x i32> @llvm.ctpop.v16i32(<16 x i32>) nounwind readnone
+
+define <WIDTH x i32> @__popcnt_int32_varying(<WIDTH x i32> %v, <WIDTH x MASK> %mask) nounwind readnone alwaysinline {
+entry:
+  %known = call i1 @llvm.is.constant.v16i1(<16 x i1> %mask)
+  %maskbits = bitcast <16 x i1> %mask to i16
+  %partial = icmp ne i16 %maskbits, -1
+  %usescalar = and i1 %known, %partial
+  br i1 %usescalar, label %scalar, label %vector
+
+scalar:
+""" + '\n'.join(lines) + f"""
+  %s = select <16 x i1> %mask, <16 x i32> {vector}, <16 x i32> zeroinitializer
+  ret <16 x i32> %s
+
+vector:
+  %counts = call <16 x i32> @llvm.ctpop.v16i32(<16 x i32> %v)
+  %masked = select <16 x i1> %mask, <16 x i32> %counts, <16 x i32> zeroinitializer
+  ret <16 x i32> %masked
+}}
+"""
+
+
+def add_fallbacks(out, job, policy):
+    variants = (
+        ('madd', madd_ir(), 'llvm.x86.avx512.pmaddw.d.512',
+         'Accumulate the byte lookup counts directly into dwords with two multiply-adds.'),
+        ('static-mask', static_mask_ir(), 'llvm.ctpop.v16i32',
+         'Keep scalar per-lane counts when a partial execution mask is known at compile time.'),
+    )
+    requests = []
+    for name, body, intrinsic, hypothesis in variants:
+        patch = out / (name + '.patch')
+        write_patch(patch, policy, body, 'int32', hypothesis, intrinsic)
+        request = out / (name + '-request.json')
+        write_json(request, dict(patch=str(patch), hypothesis=hypothesis))
+        requests.append(str(request))
+    job['on_regression'] = dict(cases={'official_even/min_time:0.100': 'official_even'}, requests=requests)
+
+
+def continue_campaign(previous, out):
+    previous = previous.resolve()
+    jobs = json.loads((previous.parent / 'queue.json').read_text())
+    state = json.loads((previous / 'state.json').read_text())
+    if state['status'] != 'complete':
+        raise ValueError('previous SKX queue has not completed')
+    out.mkdir()
+    for job in jobs:
+        result = state['cells'][job['cell']][-1]
+        job['prior_report'] = result['report']
+        if job['cell'] == f'{TARGET}:int32':
+            add_fallbacks(out, job, json.loads(Path(job['policy']).read_text()))
+    write_json(out / 'queue.json', jobs)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--policy', type=Path, required=True, help='existing paired evaluator policy to inherit')
-    parser.add_argument('--seed', type=Path, required=True, help='archived SKX vector ctpop candidate LLVM IR')
+    parser.add_argument('--continue-results', type=Path)
+    parser.add_argument('--policy', type=Path, help='existing paired evaluator policy to inherit')
+    parser.add_argument('--seed', type=Path, help='archived SKX vector ctpop candidate LLVM IR')
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--cpu', type=int, required=True)
-    parser.add_argument('--recovery-cpu', type=int, required=True)
+    parser.add_argument('--cpu', type=int)
+    parser.add_argument('--recovery-cpu', type=int)
     args = parser.parse_args()
     out = args.output.resolve()
+    if args.continue_results:
+        if any(value is not None for value in (args.policy, args.seed, args.cpu, args.recovery_cpu)):
+            parser.error('--continue-results reuses the archived policy, seed and CPUs')
+        continue_campaign(args.continue_results, out)
+        return
+    if any(value is None for value in (args.policy, args.seed, args.cpu, args.recovery_cpu)):
+        parser.error('new campaign requires --policy, --seed, --cpu and --recovery-cpu')
     baseline = json.loads(args.policy.read_text())
     archived = args.seed.read_text()
     out.mkdir()
@@ -169,14 +278,19 @@ def main():
         packet = cell / 'packet'
         packet_hash = write_packet(packet, kind)
         patch = cell / 'candidate.patch'
-        write_patch(patch, baseline, archived, kind)
+        write_patch(patch, baseline, seed_ir(archived, kind), kind,
+                    'Varying POPCNT uses the same vector intrinsic as wider SKX targets.',
+                    'llvm.ctpop.v16i' + kind.removeprefix('int'))
         request = cell / 'request.json'
         policy = cell / 'policy.json'
         write_json(request, dict(patch=str(patch), hypothesis=f'Use vector ctpop for {TARGET} varying {kind};'
                   ' compare against scalar lowering under full, constant partial and runtime masks.'))
         write_json(policy, dict(baseline, type=kind, cpu=args.cpu, aa_recovery_cpu=args.recovery_cpu,
                                packet=str(packet / CASE_FILE), packet_sha256=packet_hash))
-        jobs.append(dict(cell=f'{TARGET}:{kind}', worker='bench', policy=str(policy), request=str(request)))
+        job = dict(cell=f'{TARGET}:{kind}', worker='bench', policy=str(policy), request=str(request))
+        if kind == 'int32':
+            add_fallbacks(cell, job, json.loads(policy.read_text()))
+        jobs.append(job)
     write_json(out / 'queue.json', jobs)
 
 
