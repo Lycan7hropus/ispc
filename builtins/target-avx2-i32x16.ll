@@ -595,6 +595,196 @@ define <16 x double> @__gather64_double(<16 x i64> %ptrs,
 ;; dot product
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; popcnt
+
+declare i32 @llvm.ctpop.i32(i32) nounwind readnone
+declare <32 x i8> @llvm.x86.avx2.pshuf.b(<32 x i8>, <32 x i8>) nounwind readnone
+
+define internal <8 x i32> @__popcnt_int32_v8(<8 x i32> %v) nounwind readnone alwaysinline {
+  %v_bytes = bitcast <8 x i32> %v to <32 x i8>
+  %lo = and <32 x i8> %v_bytes, <i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15>
+  %v_shr4 = lshr <8 x i32> %v, <i32 4, i32 4, i32 4, i32 4, i32 4, i32 4, i32 4, i32 4>
+  %v_shr4_bytes = bitcast <8 x i32> %v_shr4 to <32 x i8>
+  %hi = and <32 x i8> %v_shr4_bytes, <i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15>
+  %cnt_lo = call <32 x i8> @llvm.x86.avx2.pshuf.b(<32 x i8> <i8 0, i8 1, i8 1, i8 2, i8 1, i8 2, i8 2, i8 3, i8 1, i8 2, i8 2, i8 3, i8 2, i8 3, i8 3, i8 4, i8 0, i8 1, i8 1, i8 2, i8 1, i8 2, i8 2, i8 3, i8 1, i8 2, i8 2, i8 3, i8 2, i8 3, i8 3, i8 4>, <32 x i8> %lo)
+  %cnt_hi = call <32 x i8> @llvm.x86.avx2.pshuf.b(<32 x i8> <i8 0, i8 1, i8 1, i8 2, i8 1, i8 2, i8 2, i8 3, i8 1, i8 2, i8 2, i8 3, i8 2, i8 3, i8 3, i8 4, i8 0, i8 1, i8 1, i8 2, i8 1, i8 2, i8 2, i8 3, i8 1, i8 2, i8 2, i8 3, i8 2, i8 3, i8 3, i8 4>, <32 x i8> %hi)
+  %byte_sum = add <32 x i8> %cnt_lo, %cnt_hi
+  %b32 = bitcast <32 x i8> %byte_sum to <8 x i32>
+  %s8 = lshr <8 x i32> %b32, <i32 8, i32 8, i32 8, i32 8, i32 8, i32 8, i32 8, i32 8>
+  %a1 = add <8 x i32> %b32, %s8
+  %s16 = lshr <8 x i32> %a1, <i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16>
+  %a2 = add <8 x i32> %a1, %s16
+  %res = and <8 x i32> %a2, <i32 63, i32 63, i32 63, i32 63, i32 63, i32 63, i32 63, i32 63>
+  ret <8 x i32> %res
+}
+
+define <16 x i32> @__popcnt_int32_varying(<16 x i32> %v, <16 x i32> %mask) nounwind readnone alwaysinline {
+entry:
+  %mask_known = call i1 @__is_compile_time_constant_mask(<16 x i32> %mask)
+  br i1 %mask_known, label %known_mask, label %vec_path
+
+known_mask:
+  %mask_bits = call i64 @__movmsk(<16 x i32> %mask)
+  %allon = icmp eq i64 %mask_bits, 65535
+  br i1 %allon, label %vec_path, label %scalar_path
+
+vec_path:
+  %v_lo = shufflevector <16 x i32> %v, <16 x i32> poison, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
+  %v_hi = shufflevector <16 x i32> %v, <16 x i32> poison, <8 x i32> <i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>
+  %c_lo = call <8 x i32> @__popcnt_int32_v8(<8 x i32> %v_lo)
+  %c_hi = call <8 x i32> @__popcnt_int32_v8(<8 x i32> %v_hi)
+  %vec_cnt = shufflevector <8 x i32> %c_lo, <8 x i32> %c_hi, <16 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>
+  %vec_mask_i1 = trunc <16 x i32> %mask to <16 x i1>
+  %vec_res = select <16 x i1> %vec_mask_i1, <16 x i32> %vec_cnt, <16 x i32> zeroinitializer
+  ret <16 x i32> %vec_res
+
+scalar_path:
+  %e0 = extractelement <16 x i32> %v, i32 0
+  %c0 = call i32 @llvm.ctpop.i32(i32 %e0)
+  %r0 = insertelement <16 x i32> poison, i32 %c0, i32 0
+  %e1 = extractelement <16 x i32> %v, i32 1
+  %c1 = call i32 @llvm.ctpop.i32(i32 %e1)
+  %r1 = insertelement <16 x i32> %r0, i32 %c1, i32 1
+  %e2 = extractelement <16 x i32> %v, i32 2
+  %c2 = call i32 @llvm.ctpop.i32(i32 %e2)
+  %r2 = insertelement <16 x i32> %r1, i32 %c2, i32 2
+  %e3 = extractelement <16 x i32> %v, i32 3
+  %c3 = call i32 @llvm.ctpop.i32(i32 %e3)
+  %r3 = insertelement <16 x i32> %r2, i32 %c3, i32 3
+  %e4 = extractelement <16 x i32> %v, i32 4
+  %c4 = call i32 @llvm.ctpop.i32(i32 %e4)
+  %r4 = insertelement <16 x i32> %r3, i32 %c4, i32 4
+  %e5 = extractelement <16 x i32> %v, i32 5
+  %c5 = call i32 @llvm.ctpop.i32(i32 %e5)
+  %r5 = insertelement <16 x i32> %r4, i32 %c5, i32 5
+  %e6 = extractelement <16 x i32> %v, i32 6
+  %c6 = call i32 @llvm.ctpop.i32(i32 %e6)
+  %r6 = insertelement <16 x i32> %r5, i32 %c6, i32 6
+  %e7 = extractelement <16 x i32> %v, i32 7
+  %c7 = call i32 @llvm.ctpop.i32(i32 %e7)
+  %r7 = insertelement <16 x i32> %r6, i32 %c7, i32 7
+  %e8 = extractelement <16 x i32> %v, i32 8
+  %c8 = call i32 @llvm.ctpop.i32(i32 %e8)
+  %r8 = insertelement <16 x i32> %r7, i32 %c8, i32 8
+  %e9 = extractelement <16 x i32> %v, i32 9
+  %c9 = call i32 @llvm.ctpop.i32(i32 %e9)
+  %r9 = insertelement <16 x i32> %r8, i32 %c9, i32 9
+  %e10 = extractelement <16 x i32> %v, i32 10
+  %c10 = call i32 @llvm.ctpop.i32(i32 %e10)
+  %r10 = insertelement <16 x i32> %r9, i32 %c10, i32 10
+  %e11 = extractelement <16 x i32> %v, i32 11
+  %c11 = call i32 @llvm.ctpop.i32(i32 %e11)
+  %r11 = insertelement <16 x i32> %r10, i32 %c11, i32 11
+  %e12 = extractelement <16 x i32> %v, i32 12
+  %c12 = call i32 @llvm.ctpop.i32(i32 %e12)
+  %r12 = insertelement <16 x i32> %r11, i32 %c12, i32 12
+  %e13 = extractelement <16 x i32> %v, i32 13
+  %c13 = call i32 @llvm.ctpop.i32(i32 %e13)
+  %r13 = insertelement <16 x i32> %r12, i32 %c13, i32 13
+  %e14 = extractelement <16 x i32> %v, i32 14
+  %c14 = call i32 @llvm.ctpop.i32(i32 %e14)
+  %r14 = insertelement <16 x i32> %r13, i32 %c14, i32 14
+  %e15 = extractelement <16 x i32> %v, i32 15
+  %c15 = call i32 @llvm.ctpop.i32(i32 %e15)
+  %r15 = insertelement <16 x i32> %r14, i32 %c15, i32 15
+  %scalar_mask_i1 = trunc <16 x i32> %mask to <16 x i1>
+  %scalar_res = select <16 x i1> %scalar_mask_i1, <16 x i32> %r15, <16 x i32> zeroinitializer
+  ret <16 x i32> %scalar_res
+}
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; popcnt
+
+declare i64 @llvm.ctpop.i64(i64) nounwind readnone
+declare <16 x i64> @llvm.ctpop.v16i64(<16 x i64>) nounwind readnone
+
+define <16 x i32> @__popcnt_int64_varying(<16 x i64> %0, <16 x i32> %mask) nounwind readnone alwaysinline {
+  %mask_known = call i1 @__is_compile_time_constant_mask(<16 x i32> %mask)
+  br i1 %mask_known, label %known_mask, label %simd
+
+known_mask:
+  %m = call i64 @__movmsk(<16 x i32> %mask)
+  %all_on = icmp eq i64 %m, 65535
+  br i1 %all_on, label %simd, label %scalar_partial
+
+simd:
+  %call = call <16 x i64> @llvm.ctpop.v16i64(<16 x i64> %0)
+  %trunc = trunc <16 x i64> %call to <16 x i32>
+  %mask_as_i1 = trunc <16 x i32> %mask to <16 x i1>
+  %masked = select <16 x i1> %mask_as_i1, <16 x i32> %trunc, <16 x i32> zeroinitializer
+  ret <16 x i32> %masked
+
+scalar_partial:
+  %e0 = extractelement <16 x i64> %0, i32 0
+  %c0 = call i64 @llvm.ctpop.i64(i64 %e0)
+  %t0 = trunc i64 %c0 to i32
+  %r0 = insertelement <16 x i32> poison, i32 %t0, i32 0
+  %e1 = extractelement <16 x i64> %0, i32 1
+  %c1 = call i64 @llvm.ctpop.i64(i64 %e1)
+  %t1 = trunc i64 %c1 to i32
+  %r1 = insertelement <16 x i32> %r0, i32 %t1, i32 1
+  %e2 = extractelement <16 x i64> %0, i32 2
+  %c2 = call i64 @llvm.ctpop.i64(i64 %e2)
+  %t2 = trunc i64 %c2 to i32
+  %r2 = insertelement <16 x i32> %r1, i32 %t2, i32 2
+  %e3 = extractelement <16 x i64> %0, i32 3
+  %c3 = call i64 @llvm.ctpop.i64(i64 %e3)
+  %t3 = trunc i64 %c3 to i32
+  %r3 = insertelement <16 x i32> %r2, i32 %t3, i32 3
+  %e4 = extractelement <16 x i64> %0, i32 4
+  %c4 = call i64 @llvm.ctpop.i64(i64 %e4)
+  %t4 = trunc i64 %c4 to i32
+  %r4 = insertelement <16 x i32> %r3, i32 %t4, i32 4
+  %e5 = extractelement <16 x i64> %0, i32 5
+  %c5 = call i64 @llvm.ctpop.i64(i64 %e5)
+  %t5 = trunc i64 %c5 to i32
+  %r5 = insertelement <16 x i32> %r4, i32 %t5, i32 5
+  %e6 = extractelement <16 x i64> %0, i32 6
+  %c6 = call i64 @llvm.ctpop.i64(i64 %e6)
+  %t6 = trunc i64 %c6 to i32
+  %r6 = insertelement <16 x i32> %r5, i32 %t6, i32 6
+  %e7 = extractelement <16 x i64> %0, i32 7
+  %c7 = call i64 @llvm.ctpop.i64(i64 %e7)
+  %t7 = trunc i64 %c7 to i32
+  %r7 = insertelement <16 x i32> %r6, i32 %t7, i32 7
+  %e8 = extractelement <16 x i64> %0, i32 8
+  %c8 = call i64 @llvm.ctpop.i64(i64 %e8)
+  %t8 = trunc i64 %c8 to i32
+  %r8 = insertelement <16 x i32> %r7, i32 %t8, i32 8
+  %e9 = extractelement <16 x i64> %0, i32 9
+  %c9 = call i64 @llvm.ctpop.i64(i64 %e9)
+  %t9 = trunc i64 %c9 to i32
+  %r9 = insertelement <16 x i32> %r8, i32 %t9, i32 9
+  %e10 = extractelement <16 x i64> %0, i32 10
+  %c10 = call i64 @llvm.ctpop.i64(i64 %e10)
+  %t10 = trunc i64 %c10 to i32
+  %r10 = insertelement <16 x i32> %r9, i32 %t10, i32 10
+  %e11 = extractelement <16 x i64> %0, i32 11
+  %c11 = call i64 @llvm.ctpop.i64(i64 %e11)
+  %t11 = trunc i64 %c11 to i32
+  %r11 = insertelement <16 x i32> %r10, i32 %t11, i32 11
+  %e12 = extractelement <16 x i64> %0, i32 12
+  %c12 = call i64 @llvm.ctpop.i64(i64 %e12)
+  %t12 = trunc i64 %c12 to i32
+  %r12 = insertelement <16 x i32> %r11, i32 %t12, i32 12
+  %e13 = extractelement <16 x i64> %0, i32 13
+  %c13 = call i64 @llvm.ctpop.i64(i64 %e13)
+  %t13 = trunc i64 %c13 to i32
+  %r13 = insertelement <16 x i32> %r12, i32 %t13, i32 13
+  %e14 = extractelement <16 x i64> %0, i32 14
+  %c14 = call i64 @llvm.ctpop.i64(i64 %e14)
+  %t14 = trunc i64 %c14 to i32
+  %r14 = insertelement <16 x i32> %r13, i32 %t14, i32 14
+  %e15 = extractelement <16 x i64> %0, i32 15
+  %c15 = call i64 @llvm.ctpop.i64(i64 %e15)
+  %t15 = trunc i64 %c15 to i32
+  %r15 = insertelement <16 x i32> %r14, i32 %t15, i32 15
+  %pmask_as_i1 = trunc <16 x i32> %mask to <16 x i1>
+  %pmasked = select <16 x i1> %pmask_as_i1, <16 x i32> %r15, <16 x i32> zeroinitializer
+  ret <16 x i32> %pmasked
+}
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; parallel bit deposit/extract
 
 bmi2_pdep_pext()

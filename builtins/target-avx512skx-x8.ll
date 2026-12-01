@@ -1117,6 +1117,67 @@ define <8 x double> @__rsqrt_varying_double(<8 x double> %v) nounwind readonly a
 ;; dot product
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; population count
+
+declare i1 @llvm.is.constant.i8(i8) nounwind readnone
+declare i32 @llvm.ctpop.i32(i32) nounwind readnone
+declare <WIDTH x i32> @llvm.ctpop.TYPE_SUFFIX(i32)(<WIDTH x i32>) nounwind readnone
+
+define <WIDTH x i32> @__popcnt_int32_varying(<WIDTH x i32> %0, <WIDTH x MASK> %mask) nounwind readnone alwaysinline {
+entry:
+  %m8 = bitcast <WIDTH x MASK> %mask to i8
+  %is_const = call i1 @llvm.is.constant.i8(i8 %m8)
+  %not_all = icmp ne i8 %m8, -1
+  %use_scalar = and i1 %is_const, %not_all
+  br i1 %use_scalar, label %scalar, label %vec
+
+scalar:
+  %e0 = extractelement <8 x i32> %0, i32 0
+  %p0 = call i32 @llvm.ctpop.i32(i32 %e0)
+  %r0 = insertelement <8 x i32> poison, i32 %p0, i32 0
+  %e1 = extractelement <8 x i32> %0, i32 1
+  %p1 = call i32 @llvm.ctpop.i32(i32 %e1)
+  %r1 = insertelement <8 x i32> %r0, i32 %p1, i32 1
+  %e2 = extractelement <8 x i32> %0, i32 2
+  %p2 = call i32 @llvm.ctpop.i32(i32 %e2)
+  %r2 = insertelement <8 x i32> %r1, i32 %p2, i32 2
+  %e3 = extractelement <8 x i32> %0, i32 3
+  %p3 = call i32 @llvm.ctpop.i32(i32 %e3)
+  %r3 = insertelement <8 x i32> %r2, i32 %p3, i32 3
+  %e4 = extractelement <8 x i32> %0, i32 4
+  %p4 = call i32 @llvm.ctpop.i32(i32 %e4)
+  %r4 = insertelement <8 x i32> %r3, i32 %p4, i32 4
+  %e5 = extractelement <8 x i32> %0, i32 5
+  %p5 = call i32 @llvm.ctpop.i32(i32 %e5)
+  %r5 = insertelement <8 x i32> %r4, i32 %p5, i32 5
+  %e6 = extractelement <8 x i32> %0, i32 6
+  %p6 = call i32 @llvm.ctpop.i32(i32 %e6)
+  %r6 = insertelement <8 x i32> %r5, i32 %p6, i32 6
+  %e7 = extractelement <8 x i32> %0, i32 7
+  %p7 = call i32 @llvm.ctpop.i32(i32 %e7)
+  %r7 = insertelement <8 x i32> %r6, i32 %p7, i32 7
+  %ms = select <WIDTH x i1> %mask, <WIDTH x i32> %r7, <WIDTH x i32> zeroinitializer
+  ret <WIDTH x i32> %ms
+
+vec:
+  %call = call <WIDTH x i32> @llvm.ctpop.TYPE_SUFFIX(i32)(<WIDTH x i32> %0)
+  %masked = select <WIDTH x i1> %mask, <WIDTH x i32> %call, <WIDTH x i32> zeroinitializer
+  ret <WIDTH x i32> %masked
+}
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; popcnt
+
+declare <WIDTH x i64> @llvm.ctpop.TYPE_SUFFIX(i64)(<WIDTH x i64>) nounwind readnone
+
+define <WIDTH x i32> @__popcnt_int64_varying(<WIDTH x i64> %0, <WIDTH x MASK> %mask) nounwind readnone alwaysinline {
+  %call = call <WIDTH x i64> @llvm.ctpop.TYPE_SUFFIX(i64)(<WIDTH x i64> %0)
+  %trunc = trunc <WIDTH x i64> %call to <WIDTH x i32>
+  %masked = select <WIDTH x i1> %mask, <WIDTH x i32> %trunc, <WIDTH x i32> zeroinitializer
+  ret <WIDTH x i32> %masked
+}
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; parallel bit deposit/extract
 
 bmi2_pdep_pext()
