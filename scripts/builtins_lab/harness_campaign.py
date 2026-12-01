@@ -19,6 +19,7 @@ import benchmark_gate
 import campaign_graph
 from campaign_research import CampaignResearch, ResearchConfig
 import evaluate
+import finalist_validation
 from evaluate_queue import save
 import fixture_packet
 from harness_dispatch import AgentJob, claim, deliver, digest_file
@@ -39,16 +40,34 @@ class CampaignConfig(BaseModel):
     # Screen every candidate cheaply and confirm only screen survivors. The
     # config digest is frozen, so a campaign keeps the graph it started with.
     staged: StrictBool = False
+    # Run lit, functional tests and an optional sealed holdout on each
+    # confirmed_for_review winner before it is promoted (staged only).
+    finalist: 'FinalistConfig | None' = None
 
+
+class FinalistConfig(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+
+    holdout: Path | None = None
+    host_runnable: StrictBool = False
+
+
+CampaignConfig.model_rebuild()
 
 SCREEN_PROCEEDS = frozenset({'screen_pass', 'screen_uncertain'})
 SCREEN_STATUSES = SCREEN_PROCEEDS | {'screen_regression', 'duplicate_emission', 'no_material_improvement',
                                      'deferred_noisy_baseline', 'failed'}
 CONFIRM_STATUSES = frozenset({'confirmed_for_review', 'regression', 'control_moved', 'no_material_improvement',
                               'deferred_noisy_baseline', 'aa_gate_failed', 'inconclusive', 'failed'})
+FINALIST_STATUSES = frozenset({'validated_for_review', 'holdout_pending', 'finalist_rejected', 'failed'})
+# Statuses a family queue may promote to the next baseline.
+PROMOTABLE = frozenset({'confirmed_for_review', 'validated_for_review', 'holdout_pending'})
 # Final staged verdict -> replay actions. Only confirmation yields confirmed_for_review.
 STAGED_ACTIONS = {
     'confirmed_for_review': ('request_review', 'select_next_cell'),
+    'validated_for_review': ('request_review', 'select_next_cell'),
+    'holdout_pending': ('request_review', 'select_next_cell'),
+    'finalist_rejected': ('request_proposal',),
     'regression': ('request_proposal',),
     'screen_regression': ('request_proposal',),
     'control_moved': ('request_proposal',),
@@ -358,6 +377,35 @@ class PacketCampaign:
         save(self.state_path, self.state)
         return True
 
+    def validate(self):
+        """Finalist stage: one claimed full-suite and holdout run per confirmed winner."""
+        if self.row.get('verdict') != 'confirmed_for_review' or 'finalist' in self.row:
+            return True
+        confirmation = Path(self.row['report'])
+        if digest_file(confirmation) != self.row['report_sha256']:
+            raise ValueError('retained confirmation report changed')
+        settings = self.config.finalist
+        outcome = self.run_effect('finalist', 'validate_finalist',
+                                  self.stage_identity('finalist', confirmation=self.row['report_sha256'],
+                                                      holdout=str(settings.holdout) if settings.holdout else None,
+                                                      host_runnable=settings.host_runnable),
+                                  lambda destination: finalist_validation.validate_finalist(
+                                      self.policy, self.row['request'], self.config.worker, confirmation,
+                                      destination, holdout=settings.holdout,
+                                      host_runnable=settings.host_runnable))
+        if not outcome:
+            return False
+        report, result = outcome
+        recorded = result.get('confirmation', {})
+        if (result.get('phase') != finalist_validation.PHASE or result['status'] not in FINALIST_STATUSES
+                or recorded.get('report') != str(confirmation)
+                or recorded.get('sha256') != self.row['report_sha256']):
+            raise ValueError('finalist report disagrees with the confirmed round')
+        self.row['finalist'] = dict(report=str(report), report_sha256=digest_file(report), verdict=result['status'])
+        self.row['verdict'] = result['status']
+        save(self.state_path, self.state)
+        return True
+
     def decide(self):
         self.row['decided'] = True
         verdict = self.row['verdict']
@@ -365,7 +413,7 @@ class PacketCampaign:
             save(self.state_path, self.state)
             return True
         if verdict == 'failed':
-            return self.stop('evaluation_failed', evidence=self.row['report'])
+            return self.stop('evaluation_failed', evidence=self.row.get('finalist', self.row)['report'])
         if self.config.staged:
             actions = list(STAGED_ACTIONS[verdict])
         else:
@@ -394,6 +442,10 @@ def run_campaign(config_path, output, *, research_only=False, research_import=No
                 leader.evidence = (config_path.parent / leader.evidence).resolve()
     elif research_only or research_import or research_brief:
         raise ValueError('research commands require a research configuration')
+    if config.finalist and not config.staged:
+        raise ValueError('finalist validation requires a staged campaign')
+    if config.finalist and config.finalist.holdout is not None:
+        config.finalist.holdout = (config_path.parent / config.finalist.holdout).resolve(strict=True)
     if config.staged and not all(hasattr(evaluate, name) for name in ('evaluate_screen', 'confirm_screened')):
         raise ValueError('staged campaigns require evaluate.evaluate_screen and evaluate.confirm_screened')
     policy_path = (config_path.parent / config.policy).resolve(strict=True)
@@ -429,7 +481,7 @@ def run_campaign(config_path, output, *, research_only=False, research_import=No
             if state['inputs'] != inputs:
                 raise ValueError('frozen campaign inputs changed')
             for row in state['rounds']:
-                for receipt in (row, row.get('screen', {})):
+                for receipt in (row, row.get('screen', {}), row.get('finalist', {})):
                     if 'report' in receipt and digest_file(Path(receipt['report'])) != receipt['report_sha256']:
                         raise ValueError('retained evaluation report changed')
         else:
@@ -456,6 +508,7 @@ def run_campaign(config_path, output, *, research_only=False, research_import=No
             campaign_graph.run_rounds(prepare=campaign.prepare, propose=campaign.propose,
                                       evaluate=campaign.screen if config.staged else campaign.evaluate,
                                       confirm=campaign.confirm if config.staged else None,
+                                      validate=campaign.validate if config.finalist else None,
                                       decide=campaign.decide,
                                       round_limit=config.rounds, checkpointer=checkpoints,
                                       startup=(lambda: campaign.advance_research(start=True))

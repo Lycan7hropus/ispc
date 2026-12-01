@@ -23,6 +23,7 @@ def run_rounds(
     checkpointer: BaseCheckpointSaver | None = None,
     startup: Callable[[], None] | None = None,
     confirm: Callable[[], bool] | None = None,
+    validate: Callable[[], bool] | None = None,
 ) -> None:
     """Route one round at a time; each adapter reconciles its durable evidence on entry.
 
@@ -31,8 +32,11 @@ def run_rounds(
     Existing ledger-based callers recover through prepare.
 
     With confirm, evaluate is a screen that returns "confirm", "decide" or
-    False, and only the confirm stage runs the confirmation effect.
+    False, and only the confirm stage runs the confirmation effect. With
+    validate (staged only), the finalist stage runs between confirm and decide.
     """
+    if validate is not None and confirm is None:
+        raise ValueError("finalist validation requires a confirmation stage")
     graph = StateGraph(RoundState)
     graph.add_node("prepare", lambda _: {"proceed": prepare()})
     graph.add_node("propose", lambda _: {"proceed": propose()})
@@ -64,10 +68,15 @@ def run_rounds(
             "evaluate", lambda state: state["proceed"],
             {"confirm": "confirm", "decide": "decide", False: END},
         )
-        connect("confirm", "decide")
+        if validate is None:
+            connect("confirm", "decide")
+        else:
+            graph.add_node("validate", lambda _: {"proceed": validate()})
+            connect("confirm", "validate")
+            connect("validate", "decide")
     connect("decide", "prepare")
     workflow = graph.compile(checkpointer=checkpointer)
-    stages = 4 if confirm is None else 5
+    stages = 4 + (confirm is not None) + (validate is not None)
     config = {"recursion_limit": stages * round_limit + 4}
     if checkpointer is None:
         workflow.invoke({"proceed": True}, config)

@@ -13,7 +13,7 @@ import subprocess
 import time
 
 from evaluate_queue import save
-from harness_campaign import run_campaign
+from harness_campaign import PROMOTABLE, run_campaign
 from harness_dispatch import digest_file
 
 
@@ -148,7 +148,7 @@ def run(plan_path):
                                           proposal_protocol=state.get('proposal_protocol', 1))
                     outcome = dict(status=result['status'], campaign=str(directory / 'campaign' / 'campaign.json'),
                                    evidence=result.get('evidence'))
-                    if result['status'] == 'confirmed_for_review':
+                    if result['status'] in PROMOTABLE:
                         head = promote(Path(policy['repo']), policy['baseline_revision'], result['rounds'][-1])
                         state['leaders'][cell] = head
                         outcome['promoted_revision'] = head

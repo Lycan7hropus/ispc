@@ -46,8 +46,8 @@ class FakeEvaluator:
     lose_after after the report.
     """
 
-    def __init__(self, screens, confirmations=None):
-        self.screens, self.confirmations = screens, confirmations or {}
+    def __init__(self, screens, confirmations=None, finalists=None):
+        self.screens, self.confirmations, self.finalists = screens, confirmations or {}, finalists or {}
         self.calls = []
         self.lose_on_entry, self.lose_before, self.lose_after = set(), set(), set()
         self.mutate = {}
@@ -78,6 +78,13 @@ class FakeEvaluator:
         return self.run('confirmation', self.confirmations, policy, request, out,
                         screened=dict(report=str(screen_report), sha256=campaign.digest_file(screen_report)))
 
+    def finalist(self, policy, request, worker, confirmation, out, *, holdout=None, host_runnable=False):
+        confirmation = Path(confirmation)
+        assert json.loads(confirmation.read_bytes())['status'] == 'confirmed_for_review'
+        return self.run('finalist_validation', self.finalists, policy, request, out,
+                        confirmation=dict(report=str(confirmation), sha256=campaign.digest_file(confirmation)),
+                        holdout_input=dict(directory=str(holdout) if holdout else None, host_runnable=host_runnable))
+
     def count(self, phase):
         return sum(1 for name, _ in self.calls if name == phase)
 
@@ -89,7 +96,7 @@ class StagedCampaignTests(unittest.TestCase):
         self.root = Path(directory.name)
         self.patches = {}
 
-    def config(self, root, *, rounds, staged=True):
+    def config(self, root, *, rounds, staged=True, finalist=None):
         policy = dict(repo=str(LAB.parents[1]), llvm=str(root), cache=str(root),
                       baseline_revision='1' * 40, packet=str(PACKET),
                       packet_sha256=campaign.digest_file(PACKET), type='int64',
@@ -101,6 +108,8 @@ class StagedCampaignTests(unittest.TestCase):
                       rounds=rounds, budget_seconds=60)
         if staged:
             config['staged'] = True
+        if finalist is not None:
+            config['finalist'] = finalist
         write_json(root / 'config.json', config)
         return root / 'config.json'
 
@@ -130,7 +139,8 @@ class StagedCampaignTests(unittest.TestCase):
         with (patch.object(campaign, 'deliver', side_effect=self.deliver(root)),
               patch.object(campaign, 'save', side_effect=persist),
               patch.object(campaign.evaluate, 'evaluate_screen', evaluator.screen, create=True),
-              patch.object(campaign.evaluate, 'confirm_screened', evaluator.confirm, create=True)):
+              patch.object(campaign.evaluate, 'confirm_screened', evaluator.confirm, create=True),
+              patch.object(campaign.finalist_validation, 'validate_finalist', evaluator.finalist)):
             return campaign.run_campaign(config, root / 'campaign')
 
     def reference(self):
@@ -320,6 +330,118 @@ class StagedCampaignTests(unittest.TestCase):
         self.assertFalse((self.root / 'campaign').exists())
 
 
+class FinalistStageTests(StagedCampaignTests):
+    """The finalist stage runs once per confirmed winner and only when configured."""
+
+    def run_campaign(self, root, evaluator, *, crash_after=None, rounds=3):
+        if not (root / 'config.json').exists():
+            self.config(root, rounds=rounds, finalist={})
+        return super().run_campaign(root, evaluator, crash_after=crash_after, rounds=rounds)
+
+    def reference(self):
+        return FakeEvaluator({1: 'screen_pass', 2: 'screen_regression', 3: 'screen_pass'},
+                             {1: 'confirmed_for_review', 3: 'confirmed_for_review'},
+                             {1: 'finalist_rejected', 3: 'validated_for_review'})
+
+    def assert_reference_outcome(self, state, evaluator):
+        self.assertEqual(state['status'], 'validated_for_review')
+        self.assertEqual([row['verdict'] for row in state['rounds']],
+                         ['finalist_rejected', 'screen_regression', 'validated_for_review'])
+        self.assertEqual(Path(state['rounds'][2]['finalist']['report']).parent.name, 'finalist')
+        self.assertEqual(Path(state['evidence']).parent.name, 'confirmation')
+        self.assertEqual(evaluator.calls, [('screen', 1), ('confirmation', 1), ('finalist_validation', 1),
+                                           ('screen', 2), ('screen', 3), ('confirmation', 3),
+                                           ('finalist_validation', 3)])
+
+    def test_restart_after_each_persisted_stage_repeats_no_effect(self):
+        evaluator = self.reference()
+        writes = []
+        (self.root / 'reference').mkdir()
+        state = self.run_campaign(self.root / 'reference', evaluator,
+                                  crash_after=lambda value: writes.append(1) and False)
+        self.assert_reference_outcome(state, evaluator)
+        for boundary in range(1, len(writes) + 1):
+            with self.subTest(boundary=boundary):
+                root = self.root / f'restart-{boundary}'
+                root.mkdir()
+                evaluator, seen = self.reference(), []
+                with self.assertRaises(LostController):
+                    self.run_campaign(root, evaluator,
+                                      crash_after=lambda value: seen.append(1) or len(seen) == boundary)
+                state = self.run_campaign(root, evaluator)
+                self.assert_reference_outcome(state, evaluator)
+                self.assertEqual(self.run_campaign(root, evaluator), state)
+
+    def test_finalist_statuses_route(self):
+        for status, campaign_status in (('validated_for_review', 'validated_for_review'),
+                                        ('holdout_pending', 'holdout_pending'),
+                                        ('finalist_rejected', 'round_limit'),
+                                        ('failed', 'evaluation_failed')):
+            with self.subTest(status=status):
+                root = self.root / status
+                root.mkdir()
+                evaluator = FakeEvaluator({1: 'screen_pass'}, {1: 'confirmed_for_review'}, {1: status})
+                state = self.run_campaign(root, evaluator, rounds=1)
+                self.assertEqual(state['status'], campaign_status)
+                self.assertEqual(state['rounds'][0]['finalist']['verdict'], status)
+                self.assertEqual(evaluator.count('finalist_validation'), 1)
+                self.assertTrue(campaign_status != 'validated_for_review' or status in campaign.PROMOTABLE)
+        self.assertNotIn('finalist_rejected', campaign.PROMOTABLE)
+
+    def test_non_winners_skip_the_finalist_stage(self):
+        evaluator = FakeEvaluator({1: 'screen_pass', 2: 'screen_regression'}, {1: 'regression'})
+        state = self.run_campaign(self.root, evaluator, rounds=2)
+        self.assertEqual(state['status'], 'round_limit')
+        self.assertEqual(evaluator.count('finalist_validation'), 0)
+
+    def test_lost_finalist_dispatch_fails_closed(self):
+        for point in ('lose_on_entry', 'lose_before'):
+            with self.subTest(point=point):
+                root = self.root / point
+                root.mkdir()
+                evaluator = FakeEvaluator({1: 'screen_pass'}, {1: 'confirmed_for_review'}, {1: 'validated_for_review'})
+                getattr(evaluator, point).add('finalist_validation')
+                with self.assertRaises(LostController):
+                    self.run_campaign(root, evaluator, rounds=1)
+                getattr(evaluator, point).clear()
+                state = self.run_campaign(root, evaluator, rounds=1)
+                self.assertEqual(state['status'], 'dispatch_unverified')
+                self.assertEqual(evaluator.count('finalist_validation'), 1)
+
+    def test_corrupt_finalist_receipt_fails_closed(self):
+        cases = (lambda report: dict(report, phase='confirmation'),
+                 lambda report: dict(report, status='confirmed_for_review'),
+                 lambda report: dict(report, confirmation=dict(report['confirmation'], sha256='0' * 64)),
+                 lambda report: dict(report, patch_sha256='0' * 64))
+        for index, mutate in enumerate(cases):
+            with self.subTest(case=index):
+                root = self.root / str(index)
+                root.mkdir()
+                evaluator = FakeEvaluator({1: 'screen_pass'}, {1: 'confirmed_for_review'}, {1: 'validated_for_review'})
+                evaluator.mutate['finalist_validation'] = mutate
+                for _ in range(2):
+                    with self.assertRaisesRegex(ValueError, 'disagrees'):
+                        self.run_campaign(root, evaluator, rounds=1)
+                self.assertEqual(evaluator.count('finalist_validation'), 1)
+
+    def test_finalist_requires_staged_campaign(self):
+        config = self.config(self.root, rounds=1, staged=False, finalist={})
+        with patch.object(campaign, 'deliver') as provider:
+            with self.assertRaisesRegex(ValueError, 'requires a staged campaign'):
+                campaign.run_campaign(config, self.root / 'campaign')
+            provider.assert_not_called()
+
+    # Inherited cases that assume no finalist stage.
+    test_report_written_before_lost_controller_is_reused = None
+    test_lost_dispatch_without_report_fails_closed = None
+    test_confirmed_winner_promotes_through_family_helper = None
+    test_corrupt_receipt_identity_fails_closed = None
+    test_single_stage_config_keeps_original_evaluator = None
+    test_staged_config_requires_staged_evaluator = None
+    test_negative_routes_never_promote = None
+    test_changed_screen_report_blocks_confirmation = None
+
+
 class GraphRoutingTests(unittest.TestCase):
     def route(self, routes, confirm=True, checkpoint=None):
         calls, routes = [], list(routes)
@@ -341,6 +463,26 @@ class GraphRoutingTests(unittest.TestCase):
             'prepare', 'propose', 'evaluate', 'confirm', 'decide',
             'prepare', 'propose', 'evaluate', 'decide',
             'prepare', 'propose', 'evaluate'])
+
+    def test_validate_runs_between_confirm_and_decide(self):
+        calls, routes = [], ['confirm', 'decide', False]
+
+        def stage(name, result):
+            def run():
+                calls.append(name)
+                return result() if callable(result) else result
+            return run
+
+        campaign_graph.run_rounds(
+            prepare=stage('prepare', True), propose=stage('propose', True),
+            evaluate=stage('evaluate', lambda: routes.pop(0)), decide=stage('decide', True),
+            confirm=stage('confirm', True), validate=stage('validate', True), round_limit=4)
+        self.assertEqual(calls, ['prepare', 'propose', 'evaluate', 'confirm', 'validate', 'decide',
+                                 'prepare', 'propose', 'evaluate', 'decide',
+                                 'prepare', 'propose', 'evaluate'])
+        with self.assertRaisesRegex(ValueError, 'requires a confirmation stage'):
+            campaign_graph.run_rounds(prepare=lambda: True, propose=lambda: True, evaluate=lambda: True,
+                                      decide=lambda: True, validate=lambda: True, round_limit=1)
 
     def test_single_stage_graph_is_unchanged(self):
         self.assertEqual(self.route([True, False], confirm=False), [
