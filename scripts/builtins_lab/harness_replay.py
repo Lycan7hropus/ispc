@@ -14,8 +14,12 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict
 
+# Terminal verdicts only. A staged screen that may proceed (screen_pass,
+# screen_uncertain) is not a verdict: it continues to confirmation, so replay
+# and dispatch refuse it. A failed evaluation stops the campaign elsewhere.
 Verdict = Literal['confirmed_for_review', 'regression', 'control_moved', 'aa_gate_failed',
-                  'no_material_improvement', 'duplicate_emission', 'inconclusive']
+                  'no_material_improvement', 'duplicate_emission', 'inconclusive',
+                  'screen_regression', 'deferred_noisy_baseline']
 Action = Literal['research_brief', 'deep_research', 'request_review', 'select_next_cell', 'request_proposal', 'defer_baseline']
 
 
@@ -89,6 +93,9 @@ def build_graph(checkpointer: SqliteSaver, pause: bool):
         'no_material_improvement': 'regression',
         'aa_gate_failed': 'aa_gate_failed',
         'inconclusive': 'inconclusive',
+        # Staged screen verdicts reuse the nodes of their full-protocol equivalents.
+        'screen_regression': 'regression',
+        'deferred_noisy_baseline': 'aa_gate_failed',
     }
     nodes = {
         'confirmed_for_review': confirmed, 'regression': regressed,
