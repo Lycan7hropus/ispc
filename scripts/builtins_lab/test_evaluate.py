@@ -14,6 +14,7 @@ import time
 import unittest
 from unittest import mock
 
+import benchmark_gate
 import evaluate
 import run
 
@@ -132,7 +133,7 @@ class RestorationTests(unittest.TestCase):
                 instance.build.mkdir()
                 (instance.build / 'CMakeCache.txt').write_text('fixed config')
                 instance.originals = {}
-                instance.policy = dict(official_popcnt=True)
+                instance.gate = benchmark_gate.selected(dict(official_popcnt=True, protocol='paired'))
                 instance.report = dict(status='failed')
                 for label in ('baseline', 'candidate'):
                     context = out / f'{label}-contexts'

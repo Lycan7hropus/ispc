@@ -91,7 +91,9 @@ trusts their exit codes; it cannot determine whether the selected tests are adeq
 
 ```bash
 python3 scripts/builtins_lab/run.py job.json --output /tmp/shuffle-experiment-001
-python3 -m unittest discover -s scripts/builtins_lab -p 'test_*.py'
+# From a Python environment with scripts/builtins_lab/harness-requirements.txt installed.
+python -m unittest discover -s scripts/builtins_lab -p 'test_*.py'
+python -m unittest discover -s scripts/builtins_lab/harness_tests -p 'test_*.py'
 ```
 
 The output directory must be new. Every correctness command must succeed before
@@ -433,10 +435,14 @@ repository is a task queue and self-hosted runner invoking this checkout's
 bench_entry.sh. The historical campaign-loop and campaign-prototype worktrees
 retain evidence from earlier experiments.
 
+For a new builtin campaign, use the [shared campaign entry point](#shared-builtin-campaign).
+The commands below are for the existing standalone masked-i64 screen.
+Use a Python environment with `scripts/builtins_lab/harness-requirements.txt` installed.
+
 Start a new campaign on the benchmark host (use a pinned compiler available
 there, an authorized/configured AGY account, and an allowed CPU):
 
-    python3 scripts/builtins_lab/popcnt_loop.py "$HOME/ispc-campaigns/popcnt-001" --cpu 12 --cxx clang++-20
+    python scripts/builtins_lab/popcnt_loop.py "$HOME/ispc-campaigns/popcnt-001" --cpu 12 --cxx clang++-20
 
 To resume, run the same command with only the existing output directory.
 Specify optional bounds and public "--research notes.md" only on the first
@@ -1127,3 +1133,131 @@ Statuses are `confirmed_for_review`, `no_material_improvement`, `regression`,
 inconclusive, and 1 for failure. No status commits or merges a patch automatically.
 The adapter is a reusable submission boundary, independent of an agent provider.
 Larger target families need their own reviewed semantic cases and build policies.
+
+
+### Shared builtin campaign
+
+`harness_campaign.py` runs one reviewed fixture packet per campaign. The
+evaluation policy supplies the packet, pinned baseline, machine and measurement
+rules. The prompt supplies family-specific knowledge. The controller reads the
+allowed files and benchmark cases from the packet. Run with a configured AGY
+provider and a dedicated evaluator worker:
+
+```json
+{
+  "policy": "policy.json",
+  "prompt": "prompt.txt",
+  "worker": "builtin-experiment",
+  "rounds": 4,
+  "budget_seconds": 3600,
+  "agent_timeout": 360
+}
+```
+
+```bash
+python scripts/builtins_lab/harness_campaign.py campaign-config.json --output /absolute/campaign-output
+```
+
+Pass the same configuration and output paths after a restart. LangGraph stores
+its position in `campaign.sqlite`. The output contains each frozen prompt,
+proposal, patch and evaluation report. The runner compares each candidate with
+the frozen baseline. The next proposal sees prior verdicts and the latest
+evaluation report. A result that passes the gates goes to the operator for review.
+A failed baseline stability check records a deferred result. The campaign budget
+guards the start of work, and the runner's timeouts govern work already in progress.
+Use an output directory outside the source checkout.
+
+
+#### Proposal evidence
+
+For each new campaign, the controller requires three fields in the proposal
+artifact. The existing campaign state pins the proposal format when the
+controller resumes a run.
+
+| Field | What the proposal must provide |
+|---|---|
+| `hypothesis` | The emitted code that should change and why one caller should get faster |
+| `patch` | A unified diff against the frozen baseline |
+| `evidence_plan` | The four checks described below |
+
+In `evidence_plan`, state the semantic `invariant` and give a `counterexample` with
+a concrete input and an independently derived correct result. Include the mask
+or the tail length when it matters. Use an exact fixture case label for
+`performance_case` and describe what result would reject the claim in
+`performance_falsifier`. Identify any gap in the frozen fixture.
+
+The controller includes the plan and verdict in the next round's context.
+It rejects unknown case labels before dispatching the evaluator.
+The evaluator runs the frozen independent
+oracle and functional tests before timing any candidate. The proposed
+counterexample is recorded for review and fixture development. Passing the
+oracle establishes correctness on the inputs the fixture tests.
+
+
+#### Campaign research
+
+Add a `research` object to the shared campaign configuration to enable the
+LangGraph startup step:
+
+```json
+{
+  "knowledge_dir": "/absolute/lab-knowledge",
+  "family": "reduce_equal",
+  "goal": "Compare equality reduction strategies for partially active lanes and identify a falsifying caller.",
+  "planner_model": "gemini-3.8-flash-medium",
+  "model": "gemini-4-neon-xhigh",
+  "timeout": 600
+}
+```
+
+The packet supplies the target, element type, baseline, allowed files and caller
+cases. The controller gathers short excerpts from the pinned source and
+fixture. The planning agent uses them and the local reports to write one
+question per uncovered research topic. The original and
+normalized reports are retained under the shared knowledge directory. Exact
+scope matches cover answered topics. Related same-family reports provide
+context for the planner. The scope includes the goal so a change of focus
+can produce a different brief.
+
+The configured Antigravity CLI (`agy`) runs the research in a background
+worker using the existing signed-in account. The worker uses the named Gemini
+model and high reasoning effort and records its delivery receipt. Each proposed
+round uses up to five available reports. Benchmarks can proceed while the
+report is pending. To start or collect research separately, including after
+the measurement rounds end, reuse the same paths:
+
+```bash
+python scripts/builtins_lab/harness_campaign.py campaign-config.json --output /absolute/campaign-output --research-only
+```
+
+For native Gemini Deep Research, set `"provider": "external"` and
+`"family_state": "/absolute/family-state.json"` in the family research configuration.
+The manifest supplies one row per target, type and form, including unsupported
+and unmeasured variants. Its fingerprint is part of the shared research scope.
+The controller waits for an import and does not dispatch Antigravity for this
+provider. Export the complete brief for Gemini without starting the campaign:
+
+```bash
+python scripts/builtins_lab/harness_campaign.py campaign-config.json \
+  --output /absolute/campaign-output --research-brief /absolute/gemini-brief.txt
+```
+
+For POPCNT, build the manifest from the archived codegen inventory and
+evaluation artifacts. The optional historical archive adds earlier paired
+comparisons and their original verdicts.
+
+```bash
+python scripts/builtins_lab/popcnt_family_state.py /absolute/inventory.json \
+  /absolute/campaign-archive /absolute/family-state.json \
+  --historical-archive /absolute/older-campaign-archive
+```
+
+An existing report can be imported for the exact configured scope. Supply a
+reviewed JSON document with a `findings` list, where every item contains a
+`topic` (implementations, isa, compiler, callers, or validation), an `answer`
+and a list of public `sources` URLs. Include only topics the original source
+actually covers. The second input is optional and can preserve the original PDF:
+
+```bash
+python scripts/builtins_lab/harness_campaign.py campaign-config.json --output /absolute/campaign-output     --research-import findings.json --research-original original.pdf
+```

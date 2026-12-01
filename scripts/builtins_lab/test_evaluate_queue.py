@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -10,9 +11,56 @@ from unittest.mock import patch
 import evaluate_queue
 import fixture_packet
 import popcnt_skx
+import run
 
 
 class QueueTests(unittest.TestCase):
+    def test_queue_keeps_two_packets_for_the_same_target_and_type_distinct(self):
+        target_type = 'avx2-i32x8:int64'
+        popcnt = Path(__file__).with_name('packets') / 'popcnt_i64_avx2/packet.json'
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            other = out / 'other'
+            other.mkdir()
+            manifest = fixture_packet.load(popcnt)
+            manifest['manifest'].update(name='other_builtin_fixture', cases=['other_case/1'],
+                                        discovery_cases=['other_case/1'])
+            manifest['raw'] = json.dumps(manifest['manifest']).encode()
+            other_packet = other / 'packet.json'
+            other_packet.write_bytes(manifest['raw'])
+            for name, content in manifest['content'].items():
+                (other / name).write_bytes(content)
+            patch_path = out / 'candidate.patch'
+            patch_path.write_text('patch')
+            request = out / 'request.json'
+            request.write_text(json.dumps(dict(hypothesis='Compare a builtin', patch=str(patch_path))))
+            jobs = []
+            for packet in (popcnt, other_packet):
+                name = json.loads(packet.read_text())['name']
+                policy = out / f'{name}.json'
+                policy.write_text(json.dumps(dict(
+                    repo=str(out), llvm=str(out), cache=str(out), baseline_revision='1' * 40,
+                    packet=str(packet), packet_sha256=run.sha256(packet), type='int64',
+                    cpu=min(os.sched_getaffinity(0)), runs=3, repetitions=2, min_gain=.03,
+                    max_regression=.03, jobs=1, timeout=1)))
+                jobs.append(dict(cell=f'{name}:{target_type}', worker='test', request=str(request),
+                                 policy=str(policy)))
+            queue = out / 'queue.json'
+            queue.write_text(json.dumps(jobs))
+            with patch.object(evaluate_queue.evaluate, 'Evaluation') as evaluator:
+                evaluator.return_value.evaluate.side_effect = [
+                    {'status': 'confirmed_for_review'}, {'status': 'regression'}]
+                state = evaluate_queue.run_queue(queue, out / 'results')
+                self.assertEqual(state, evaluate_queue.run_queue(queue, out / 'results'))
+            self.assertEqual([attempts[0]['status'] for attempts in state['cells'].values()],
+                             ['confirmed_for_review', 'regression'])
+            self.assertEqual(evaluator.call_count, 2)
+
+            jobs.append(dict(jobs[1], cell=target_type))
+            queue.write_text(json.dumps(jobs))
+            with self.assertRaisesRegex(ValueError, 'queue cells must be unique'):
+                evaluate_queue.load_queue(queue)
+
     def test_runs_second_cell_after_failed_gate_and_resume_skips_both(self):
         jobs = [({'cell': kind, 'worker': 'bench'}, {}, {}) for kind in ('int32', 'int64')]
         with tempfile.TemporaryDirectory() as tmp:

@@ -47,10 +47,11 @@ def backend_result(log):
     return result if isinstance(result, dict) else None
 
 
-def dispatch(task, repo, output, timeout=360, expected=(), *, effort=None, on_start=None, evidence=None):
+def dispatch(task, repo, output, timeout=360, expected=(), *, effort=None, model=None, on_start=None, evidence=None,
+             context_dirs=(), json_schema=None):
     if timeout < 30:
         raise ValueError('timeout must be at least 30 seconds')
-    executable = shutil.which('agy')
+    executable = shutil.which('agy') or shutil.which('agy', path=str(Path.home() / '.local/bin'))
     if executable is None:
         raise ValueError('agy not found in PATH')
     task_text = Path(task).read_text()
@@ -69,10 +70,23 @@ def dispatch(task, repo, output, timeout=360, expected=(), *, effort=None, on_st
     task_copy = host_output / 'task.txt'
     task_copy.write_text(task_text)
     command = [executable, '--sandbox', '--mode', 'accept-edits',
-               '--add-dir', str(repo), '--print-timeout', str(timeout - 10) + 's',
+               '--print-timeout', str(timeout - 10) + 's',
                '--output-format', 'stream-json', '--print', task_text]
+    if json_schema is None:
+        command[4:4] = ['--add-dir', str(repo)]
+    else:
+        if len(expected) != 1 or context_dirs:
+            raise ValueError('structured response must own one artifact and use inline context')
+        command[1:1] = ['--json-schema', str(Path(json_schema).resolve(strict=True))]
+    for directory in context_dirs:
+        directory = Path(directory).resolve(strict=True)
+        if not directory.is_dir():
+            raise ValueError('agent context must be a directory')
+        command[1:1] = ['--add-dir', str(directory)]
+    if model is not None:
+        command[1:1] = ['--model', model]
     if effort is not None:
-        if effort not in {"low", "medium", "high"}:
+        if effort not in {"low", "medium", "high", "xhigh", "max"}:
             raise ValueError("unknown agy effort")
         command[1:1] = ["--effort", effort]
     before = workspace_identity(repo, output)
@@ -109,6 +123,14 @@ def dispatch(task, repo, output, timeout=360, expected=(), *, effort=None, on_st
                 ('conversation_id', 'status', 'duration_seconds', 'num_turns', 'usage') if key in result}
             if result.get('status') != 'SUCCESS':
                 report['status'] = 'backend_failed'
+            elif json_schema is not None:
+                payload = result.get('structured_output')
+                if isinstance(payload, dict):
+                    artifact = output / expected[0]
+                    with artifact.open('x') as stream:
+                        json.dump(payload, stream, indent=2)
+                else:
+                    report['status'] = 'missing_structured_result'
         else:
             report['status'] = 'missing_backend_result'
         if any(line.startswith('[agy] print timeout') for line in log.splitlines()):

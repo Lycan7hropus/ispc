@@ -22,15 +22,16 @@ import sys
 
 import run as runner
 import fixture_packet
-import official_popcnt
+import benchmark_gate
 import paired
 
 ALLOWED = ('builtins/target-avx2-i32x8.ll',)
 TOOLS = ('run.py', 'validate_shuffle.py', 'build_shuffle_bench.py', 'evaluate.py', 'fixture_packet.py',
-         'paired.py', 'screen.py', 'official_popcnt.py')
+         'paired.py', 'screen.py', *benchmark_gate.source_files())
 POLICY_KEYS = {'repo', 'baseline_revision', 'llvm', 'cache', 'type', 'cpu',
                'runs', 'repetitions', 'min_gain', 'max_regression', 'jobs', 'timeout',
-               'packet', 'packet_sha256', 'protocol', 'pairs', 'layout_pad', 'official_popcnt', 'aa_recovery_cpu'}
+               'packet', 'packet_sha256', 'protocol', 'pairs', 'layout_pad', 'benchmark_gate', 'aa_recovery_cpu',
+               *benchmark_gate.LEGACY_KEYS}
 LIT_RESULT = re.compile(r'^(FAIL|XPASS|TIMEOUT|UNRESOLVED): ispc :: (\S+)', re.MULTILINE)
 # utils/lit prints 'Testing Time:' and then one count per non-empty status once every test has run.
 LIT_DONE = re.compile(r'^Testing Time: ', re.MULTILINE)
@@ -82,14 +83,15 @@ def validate_policy(policy):
             raise ValueError('packet must be an absolute manifest path')
         if not isinstance(policy['packet_sha256'], str) or not re.fullmatch('[0-9a-f]{64}', policy['packet_sha256']):
             raise ValueError('packet_sha256 must pin the manifest')
-    if 'official_popcnt' in policy and (type(policy['official_popcnt']) is not bool
-                                        or (policy['official_popcnt'] and policy.get('protocol') != 'paired')):
-        raise ValueError('official_popcnt must be a boolean and requires paired T1 when enabled')
+    benchmark_gate.selected(policy)
     if not re.fullmatch('[0-9a-f]{40}', policy.get('baseline_revision', '')):
         raise ValueError('baseline_revision must be a full commit SHA')
-    types = ('int32', 'int64') if 'packet' in policy else ('int16', 'int64', 'double')
-    if policy.get('type') not in types:
-        raise ValueError('type must be one of ' + ', '.join(types))
+    element_type = policy.get('type')
+    if 'packet' in policy:
+        if not isinstance(element_type, str) or not re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,39}', element_type):
+            raise ValueError('packet element type must be a nonempty identifier')
+    elif element_type not in ('int16', 'int64', 'double'):
+        raise ValueError('type must be one of int16, int64, double')
     if type(policy.get('cpu')) is not int or policy['cpu'] not in os.sched_getaffinity(0):
         raise ValueError('cpu must be available to this process')
     if 'aa_recovery_cpu' in policy:
@@ -195,8 +197,9 @@ class Evaluation:
         self.packet = (fixture_packet.load(policy['packet'], policy['packet_sha256'])
                        if 'packet' in policy else None)
         self.target = self.packet['manifest']['target'] if self.packet else 'avx2-i32x8'
-        if policy.get('official_popcnt') and self.packet['manifest']['name'] != official_popcnt.PACKETS.get((self.target, policy['type'])):
-            raise ValueError('official_popcnt requires a matching reviewed POPCNT packet')
+        self.gate = benchmark_gate.selected(policy)
+        if self.packet:
+            benchmark_gate.validate_packet(self.gate, self.packet['manifest'], policy)
         self.patch = self.out / 'candidate.patch'
         shutil.copyfile(request['patch'], self.patch)
         allowed = self.packet['manifest']['allowed_paths'] if self.packet else ALLOWED
@@ -393,7 +396,7 @@ class Evaluation:
         self.compile_candidate()
         self.fixtures('candidate', self.out / 'candidate-ispc')
         if self.packet:
-            for inherited in fixture_packet.INHERITED_TARGETS[self.target]:
+            for inherited in fixture_packet.INHERITED_TARGETS.get(self.target, ()):
                 self.stage('candidate-vnni-compile', self.packet_command(self.out / 'candidate-ispc',
                     self.out / 'candidate-vnni-unverified', self.out / 'candidate-vnni-contexts',
                     inherited, True))
@@ -436,8 +439,12 @@ class Evaluation:
         if paired_protocol:
             for key in ('runs', 'repetitions'):
                 job.pop(key)
+            controls = [case for case in cases if case.startswith('control_')]
+            regression_only = benchmark_gate.regression_only_cases(self.policy, controls)
+            if regression_only:
+                job['regression_only_cases'] = regression_only
             job.update(pairs=self.policy['pairs'],
-                       control_cases=[case for case in cases if case.startswith('control_')])
+                       control_cases=[case for case in controls if case not in regression_only])
             if confirmation:
                 job['cpu'] = self.report['discovery']['measurement_cpu']
             else:
@@ -510,24 +517,26 @@ class Evaluation:
         return binary
 
     def measure_official(self):
-        directory = self.out / 'official-popcnt'
-        print('official-popcnt', flush=True)
-        self.report['official_popcnt'] = dict(status='running', report=str(directory / 'report.json'))
+        name, adapter = self.gate
+        directory = self.out / name.replace('_', '-')
+        print(directory.name, flush=True)
+        self.report[name] = dict(status='running', report=str(directory / 'report.json'))
         self.save()
         cpu = self.report['confirmation']['measurement_cpu']
         recovery_cpu = self.policy.get('aa_recovery_cpu')
         try:
-            result = official_popcnt.evaluate(
+            result = adapter.evaluate(
                 self.source, self.build, self.llvm, self.home / 'baseline-ispc', self.out / 'candidate-ispc',
                 [self.oracle_binary(label) for label in ('baseline', 'candidate')], directory,
                 cpu=cpu, aa_recovery_cpu=recovery_cpu if recovery_cpu != cpu else None,
                 target=self.target, element_type=self.policy['type'],
                 min_gain=self.policy['min_gain'],
-                max_regression=self.policy['max_regression'], timeout=self.policy['timeout'])
+                max_regression=self.policy['max_regression'], timeout=self.policy['timeout'],
+                **adapter.options(self.policy))
         except Exception:
-            self.report['official_popcnt']['status'] = 'failed'
+            self.report[name]['status'] = 'failed'
             raise
-        self.report['official_popcnt'].update(
+        self.report[name].update(
             status=result['status'], aa_gate=result['aa_gate'], measurement_cpu=result['measurement_cpu'],
             aa_attempts=[dict(cpu=attempt['cpu'], **attempt['gate'])
                          for attempt in result.get('aa_attempts', [])],
@@ -557,9 +566,9 @@ class Evaluation:
         return sorted(other) or None
 
     def evaluate(self):
-        official = getattr(self, 'policy', {}).get('official_popcnt', False)
-        if official:
-            self.report['official_popcnt'] = dict(status='skipped', reason='requires a qualifying T1 confirmation')
+        gate = getattr(self, 'gate', None)
+        if gate:
+            self.report[gate[0]] = dict(status='skipped', reason='requires a qualifying T1 confirmation')
         try:
             with worker_lock(self.home / 'worker.lock'):
                 try:
@@ -581,7 +590,7 @@ class Evaluation:
                         status = self.measure()
                         if status == 'candidate_for_confirmation':
                             status = self.measure(confirmation=True)
-                            if status == 'candidate_for_confirmation' and official:
+                            if status == 'candidate_for_confirmation' and gate:
                                 status = self.measure_official()
                         self.report['status'] = ('confirmed_for_review' if status == 'candidate_for_confirmation' else status)
                 finally:

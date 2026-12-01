@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 
+import benchmark_gate
 import run as runner
 
 INHERITED_TARGETS = {'avx2-i32x8': ('avx2vnni-i32x8',), 'avx512skx-x16': ()}
@@ -34,8 +35,10 @@ def load(path, expected_sha256=None):
     if expected_sha256 is not None and digest != expected_sha256:
         raise ValueError('fixture packet manifest hash mismatch')
     manifest = json.loads(raw)
-    if set(manifest) != FIELDS or manifest['schema'] != 1 or manifest['target'] not in INHERITED_TARGETS:
-        raise ValueError('unsupported fixture packet schema/target')
+    if set(manifest) != FIELDS or manifest['schema'] != 1:
+        raise ValueError('unsupported fixture packet schema')
+    if not isinstance(manifest['target'], str) or not re.fullmatch(r'[a-z0-9][a-z0-9_.-]{0,63}', manifest['target']):
+        raise ValueError('invalid fixture packet target')
     if not isinstance(manifest['name'], str) or not re.fullmatch('[a-zA-Z0-9_-]+', manifest['name']):
         raise ValueError('invalid fixture packet name')
     for name in names(manifest['allowed_paths'], 'allowed_paths'):
@@ -83,7 +86,7 @@ def compile_packet(packet_path, ispc, cxx, build, source_root, validation, conte
     manifest = packet['manifest']
     parent = manifest['target']
     target = parent if target is None else target
-    if target != parent and target not in INHERITED_TARGETS[parent]:
+    if target != parent and target not in INHERITED_TARGETS.get(parent, ()):
         raise ValueError('unsupported packet compilation target')
     if target != manifest['target'] and not compile_only:
         raise ValueError('inherited target is compile-only')
@@ -121,7 +124,7 @@ def compile_packet(packet_path, ispc, cxx, build, source_root, validation, conte
                     '-h', directory / header], directory)
             command(stem + '-assembly', [*base, '--emit-asm', '-o', directory / (stem + '.s')], directory)
             command(stem + '-ir', [*base, '--emit-llvm-text', '-o', directory / (stem + '.ll')], directory)
-        oracle_flags = ['-mno-popcnt'] if parent == 'avx512skx-x16' else []
+        oracle_flags = benchmark_gate.oracle_flags(manifest)
         command('oracle-link', [cxx, '-std=c++17', '-O2', '-g', '-mavx2', *oracle_flags,
             validation / 'oracle.cpp', validation / 'oracle.o', '-I' + str(validation),
             '-o', validation / 'validate-builtin'], validation)

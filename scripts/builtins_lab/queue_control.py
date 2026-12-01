@@ -1,6 +1,6 @@
 # Copyright (c) 2026, Intel Corporation
 # SPDX-License-Identifier: BSD-3-Clause
-"""Start a POPCNT evaluation queue once, or read its durable status."""
+"""Start a builtin evaluation queue once, or read its durable status."""
 
 import argparse
 import fcntl
@@ -8,8 +8,25 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from threading import Thread
 
 from evaluate_queue import load_queue, save
+
+
+def process_running(pid, argv):
+    try:
+        live = (Path('/proc') / str(pid) / 'cmdline').read_bytes().rstrip(b'\x00').split(b'\x00')
+        return live == [part.encode() for part in argv]
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
+def start_detached(argv, log_path):
+    with log_path.open('ab') as log:
+        child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log,
+                                 stderr=subprocess.STDOUT, start_new_session=True)
+    Thread(target=child.wait, daemon=True).start()
+    return child.pid
 
 
 def status(output, planned, argv):
@@ -21,11 +38,7 @@ def status(output, planned, argv):
     running = False
     if process_file.is_file():
         pid = json.loads(process_file.read_text())['pid']
-        try:
-            live = (Path('/proc') / str(pid) / 'cmdline').read_bytes().rstrip(b'\x00').split(b'\x00')
-            running = live == [part.encode() for part in argv]
-        except (FileNotFoundError, ProcessLookupError):
-            pass
+        running = process_running(pid, argv)
     phase = 'complete' if raw.get('status') == 'complete' else 'running' if running else 'inactive'
     return dict(state=phase, cells=cells, evidence=str(state_file))
 
@@ -47,10 +60,8 @@ def control(queue, output, start):
         if report['state'] != 'inactive':
             return report
         load_queue(queue)
-        with (output / 'controller.log').open('ab') as log:
-            child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log,
-                                     stderr=subprocess.STDOUT, start_new_session=True)
-        save(output / 'controller.json', {'pid': child.pid})
+        pid = start_detached(argv, output / 'controller.log')
+        save(output / 'controller.json', {'pid': pid})
         report['state'] = 'running'
         return report
 

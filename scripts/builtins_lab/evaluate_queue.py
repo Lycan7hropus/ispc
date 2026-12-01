@@ -5,16 +5,14 @@
 import argparse
 import fcntl
 import json
-import re
-import subprocess
-from collections import Counter
 from pathlib import Path
 import sys
 
-from audit_popcnt_codegen import caller_instructions
+import benchmark_gate
+import campaign_graph
+from caller_codegen import binary_instructions, caller_instructions
 import evaluate
 import fixture_packet
-import official_popcnt
 import run
 
 
@@ -33,6 +31,11 @@ def pinned_request(path, inputs):
     return request
 
 
+def measurement_stages(policy):
+    gate = benchmark_gate.selected(policy)
+    return ('discovery', 'confirmation', gate[0]) if gate else ('discovery', 'confirmation')
+
+
 def archive_report(path, request, policy, inputs, label='seed'):
     path = Path(path)
     report = json.loads(path.read_text())
@@ -40,11 +43,11 @@ def archive_report(path, request, policy, inputs, label='seed'):
             or report['request'] != request or report['patch_sha256'] != inputs[request['patch']]):
         raise ValueError(f'{path}: archived evaluation differs from the frozen job')
     inputs[str(path)] = run.sha256(path)
-    for stage in ('discovery', 'confirmation', 'official_popcnt'):
+    for stage in measurement_stages(policy):
         if 'report' in report.get(stage, {}):
             evidence = Path(report[stage]['report'])
             inputs[str(evidence)] = run.sha256(evidence)
-            if stage == 'official_popcnt':
+            if stage not in ('discovery', 'confirmation'):
                 recorded = json.loads(evidence.read_text())
                 for side in ('baseline', 'candidate'):
                     binary = Path(recorded['job'][side])
@@ -67,19 +70,10 @@ def archive_report(path, request, policy, inputs, label='seed'):
 RECOVERABLE_REGRESSION = ('regression', 'control_moved')
 
 
-def official_instructions(objdump, binary, caller):
-    output = subprocess.check_output([objdump, '--no-show-raw-insn',
-                                      '--disassemble-symbols=' + caller, binary],
-                                     text=True, timeout=30)
-    if f'<{caller}>:' not in output:
-        raise ValueError(f'{caller}: missing official POPCNT disassembly')
-    return dict(sorted(Counter(re.findall(r'^\s*[0-9a-f]+:\s+([a-z][a-z0-9]+)\b', output, re.M)).items()))
-
-
 def regression_feedback(attempt, cases):
     path = Path(attempt['report'])
     report = json.loads(path.read_text())
-    phase = next((stage for stage in ('discovery', 'confirmation', 'official_popcnt')
+    phase = next((stage for stage in measurement_stages(report['policy'])
                   if report.get(stage, {}).get('status') in RECOVERABLE_REGRESSION), None)
     if phase is None:
         return None
@@ -93,9 +87,9 @@ def regression_feedback(attempt, cases):
     for name, row in failures.items():
         caller = cases[name]
         data = dict(caller=caller, ratio=row['trimmed_mean_ratio'], ci95=row['ci95'])
-        if phase == 'official_popcnt':
+        if phase not in ('discovery', 'confirmation'):
             objdump = Path(report['policy']['llvm']) / 'llvm-objdump'
-            data['instructions'] = {side: official_instructions(objdump, stage_report['job'][side], caller)
+            data['instructions'] = {side: binary_instructions(objdump, stage_report['job'][side], caller)
                                     for side in ('baseline', 'candidate')}
         else:
             data['instructions'] = {side: caller_instructions(path.parent / f'{side}-contexts/contexts.s', [caller])[caller]
@@ -112,6 +106,7 @@ def load_queue(path):
         raise ValueError('queue cells must be unique')
     inputs = {str(path): run.sha256(path)}
     contents = []
+    seen = set()
     for job in jobs:
         request_path, policy_path = (Path(job[field]) for field in ('request', 'policy'))
         request = pinned_request(request_path, inputs)
@@ -119,17 +114,27 @@ def load_queue(path):
         evaluate.validate_policy(policy)
         packet_path = Path(policy['packet'])
         packet = fixture_packet.load(packet_path, policy['packet_sha256'])
-        if job['cell'] != f'{packet["manifest"]["target"]}:{policy["type"]}':
+        manifest = packet['manifest']
+        gate = benchmark_gate.selected(policy)
+        benchmark_gate.validate_packet(gate, manifest, policy)
+        target_type = f'{manifest["target"]}:{policy["type"]}'
+        packet_cell = f'{manifest["name"]}:{target_type}'
+        if job['cell'] not in (target_type, packet_cell):
             raise ValueError('queue cell disagrees with its packet and policy')
+        if packet_cell in seen:
+            raise ValueError('queue cells must be unique')
+        seen.add(packet_cell)
         for file in (policy_path, packet_path):
             inputs[str(file)] = run.sha256(file)
         job = dict(job)
         fallback = job.get('on_regression')
         if fallback:
             cases = fallback['cases']
+            inventory = set(manifest['cases'])
+            if gate:
+                inventory.update(gate[1].CASES)
             if (not cases or not isinstance(cases, dict)
-                    or any(case not in set(packet['manifest']['cases']) | set(official_popcnt.CASES) or not caller.isidentifier()
-                           for case, caller in cases.items())):
+                    or any(case not in inventory or not caller.isidentifier() for case, caller in cases.items())):
                 raise ValueError('fallback cases must name benchmark cases and their caller symbols')
             alternatives = fallback['requests']
             if not 1 <= len(alternatives) <= 2:
@@ -157,12 +162,93 @@ def load_queue(path):
     return contents, inputs
 
 
+def run_cell(job, request, policy, output, index, state_path, state):
+    name = job['cell']
+    attempts = state['cells'].setdefault(name, [])
+    if not attempts:
+        attempts.extend(job.get('archives', []))
+        save(state_path, state)
+    fallback = job.get('on_regression', {})
+    candidates = [request, *fallback.get('requests', [])]
+    variant = 0
+    label = None
+    attempt = None
+    destination = None
+    previous_evaluations = ()
+
+    def prepare():
+        nonlocal label, attempt, destination, previous_evaluations
+        if variant == len(candidates):
+            return False
+        label = 'seed' if variant == 0 else f'fallback-{variant}'
+        attempt = None
+        destination = None
+        previous_evaluations = ()
+        previous = next((item for item in reversed(attempts)
+                         if item.get('variant', 'seed') == label), None)
+        if previous is not None and previous['status'] == 'running':
+            report = Path(previous['report'])
+            recovered = json.loads(report.read_text()) if report.is_file() else {}
+            previous['status'] = recovered['status'] if recovered.get('finished') else 'interrupted'
+            save(state_path, state)
+        if previous is None or previous['status'] == 'interrupted':
+            destination = output / f'{index:02d}-attempt-{len(attempts) + 1:02d}'
+        return True
+
+    def propose():
+        nonlocal attempt, previous_evaluations
+        if destination is None:
+            return True
+        attempt = dict(status='running', report=str(destination / 'evaluation.json'), variant=label)
+        if variant:
+            terminal = [item for item in attempts if item['status'] not in ('interrupted', 'running')]
+            last = terminal[-1]
+            source = next((item for item in reversed(terminal)
+                           if item['status'] in RECOVERABLE_REGRESSION), None)
+            if last['status'] not in (*RECOVERABLE_REGRESSION, 'duplicate_emission') or source is None:
+                return False
+            feedback = regression_feedback(source, fallback['cases'])
+            if not feedback:
+                return False
+            feedback_path = output / f'{index:02d}-{label}-feedback.json'
+            save(feedback_path, feedback)
+            attempt['feedback'] = str(feedback_path)
+            previous_evaluations = tuple(Path(item['report']) for item in terminal)
+        attempts.append(attempt)
+        save(state_path, state)
+        return True
+
+    def evaluate_round():
+        if attempt is None:
+            return True
+        print(name, label, 'running', flush=True)
+        try:
+            evaluation = evaluate.Evaluation(policy, candidates[variant], job['worker'], destination)
+            if variant:
+                evaluation.prior_evaluations = previous_evaluations
+            attempt['status'] = evaluation.evaluate()['status']
+        except Exception as error:
+            attempt.update(status='failed', error=str(error))
+        return True
+
+    def decide():
+        nonlocal variant
+        if attempt is not None:
+            print(name, label, attempt['status'], flush=True)
+            save(state_path, state)
+        variant += 1
+        return True
+
+    campaign_graph.run_rounds(prepare=prepare, propose=propose, evaluate=evaluate_round,
+                              decide=decide, round_limit=len(candidates))
+
+
 def run_queue(queue, output):
     output.mkdir(parents=True, exist_ok=True)
     with (output / 'queue.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         jobs, inputs = load_queue(queue)
-        for name in {Path(__file__).name, 'audit_popcnt_codegen.py', *evaluate.TOOLS}:
+        for name in {Path(__file__).name, 'caller_codegen.py', 'campaign_graph.py', *evaluate.TOOLS}:
             tool = Path(__file__).with_name(name)
             inputs[str(tool)] = run.sha256(tool)
         state_path = output / 'state.json'
@@ -173,52 +259,7 @@ def run_queue(queue, output):
         state['status'] = 'running'
         save(state_path, state)
         for index, (job, request, policy) in enumerate(jobs, 1):
-            name = job['cell']
-            attempts = state['cells'].setdefault(name, [])
-            if not attempts:
-                attempts.extend(job.get('archives', []))
-                save(state_path, state)
-            fallback = job.get('on_regression', {})
-            variants = [request, *fallback.get('requests', [])]
-            for variant, candidate in enumerate(variants):
-                prior = [item for item in attempts if item.get('variant', 'seed') ==
-                         ('seed' if variant == 0 else f'fallback-{variant}')]
-                label = 'seed' if variant == 0 else f'fallback-{variant}'
-                if prior and prior[-1]['status'] == 'running':
-                    previous = prior[-1]
-                    report = Path(previous['report'])
-                    recovered = json.loads(report.read_text()) if report.is_file() else {}
-                    previous['status'] = recovered['status'] if recovered.get('finished') else 'interrupted'
-                    save(state_path, state)
-                if prior and prior[-1]['status'] != 'interrupted':
-                    continue
-                if variant:
-                    terminal = [item for item in attempts if item['status'] not in ('interrupted', 'running')]
-                    last = terminal[-1]
-                    source = next((item for item in reversed(terminal) if item['status'] in RECOVERABLE_REGRESSION), None)
-                    if last['status'] not in (*RECOVERABLE_REGRESSION, 'duplicate_emission') or source is None:
-                        break
-                    feedback = regression_feedback(source, fallback['cases'])
-                    if not feedback:
-                        break
-                    feedback_path = output / f'{index:02d}-{label}-feedback.json'
-                    save(feedback_path, feedback)
-                destination = output / f'{index:02d}-attempt-{len(attempts) + 1:02d}'
-                attempt = dict(status='running', report=str(destination / 'evaluation.json'), variant=label)
-                if variant:
-                    attempt['feedback'] = str(feedback_path)
-                attempts.append(attempt)
-                save(state_path, state)
-                print(name, label, 'running', flush=True)
-                try:
-                    evaluation = evaluate.Evaluation(policy, candidate, job['worker'], destination)
-                    if variant:
-                        evaluation.prior_evaluations = tuple(Path(item['report']) for item in terminal)
-                    attempt['status'] = evaluation.evaluate()['status']
-                except Exception as error:
-                    attempt.update(status='failed', error=str(error))
-                print(name, label, attempt['status'], flush=True)
-                save(state_path, state)
+            run_cell(job, request, policy, output, index, state_path, state)
         state['status'] = 'complete'
         save(state_path, state)
     return state

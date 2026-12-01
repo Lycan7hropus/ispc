@@ -16,6 +16,7 @@ import run as runner
 
 TARGET = 'avx2-i32x8'
 PACKETS = {
+    (TARGET, 'int32'): 'popcnt_i32_avx2_v1',
     (TARGET, 'int64'): 'popcnt_i64_avx2_v1',
     ('avx512skx-x16', 'int32'): 'popcnt_i32_skx_x16_v1',
     ('avx512skx-x16', 'int64'): 'popcnt_i64_skx_x16_v1',
@@ -25,18 +26,63 @@ CASES = sorted(f'popcnt_stdlib_{mode}_{width}_{mask}/8192'
                for mask in ('all', 'even'))
 
 
+LEGACY_PROFILE_KEYS = {'combined_popcnt'}
+
+
+def validate_profile(policy, manifest=None):
+    if 'combined_popcnt' not in policy:
+        return
+    flag = policy['combined_popcnt']
+    if type(flag) is not bool or (flag and policy.get('protocol') != 'paired'):
+        raise ValueError('combined_popcnt must be a boolean and requires paired T1 when enabled')
+    if flag and manifest is not None:
+        target = manifest['target']
+        if target != 'avx512skx-x16' or manifest['name'] != PACKETS.get((target, policy['type'])):
+            raise ValueError('combined_popcnt requires a matching reviewed SKX x16 packet')
+
+
+def regression_only_cases(policy, controls):
+    if not policy.get('combined_popcnt'):
+        return []
+    other_type = 'int64' if policy['type'] == 'int32' else 'int32'
+    return [case for case in controls if case.startswith(f'control_{other_type}/')]
+
+
+def oracle_flags(manifest):
+    return ['-mno-popcnt'] if manifest['name'].startswith('popcnt_') else []
+
+
+def options(policy):
+    return {'combined': policy.get('combined_popcnt', False)}
+
+
 def evaluate(source, build, llvm, baseline, candidate, oracles, out, *,
              cpu, pairs=80, min_time=0.1, min_gain=0.03, max_regression=0.03, timeout=300,
-             aa_recovery_cpu=None, target=TARGET, element_type='int64'):
-    if (target, element_type) not in PACKETS:
-        raise ValueError('unsupported official POPCNT target/type')
+             aa_recovery_cpu=None, target=TARGET, element_type='int64', combined=False,
+             comparison_types=None, benchmark_source=None):
+    if comparison_types is None:
+        if (target, element_type) not in PACKETS or (combined and target != 'avx512skx-x16'):
+            raise ValueError('unsupported official POPCNT target/type')
+    elif (not re.fullmatch(r'[a-z0-9][a-z0-9_.-]*', target)
+          or not comparison_types or not set(comparison_types) <= {'int32', 'int64'}):
+        raise ValueError('invalid official POPCNT comparison scope')
     # The varying int64 workload starts with int64 and then calls int32 seven times.
     # Its movement cannot promote an int32 patch, but a slowdown blocks the patch.
-    mixed = [case for case in CASES if element_type == 'int32' and '_varying_int64_' in case]
-    controls = [case for case in CASES if f'_varying_{element_type}_' not in case and case not in mixed]
+    mixed = [case for case in CASES if not combined and element_type == 'int32' and '_varying_int64_' in case]
+    if comparison_types is not None:
+        # The int64 caller includes int32 operations when the chain narrows.
+        # Uniform operations and int32 cases with an int64-only patch are controls.
+        mixed = []
+        controls = [case for case in CASES if '_uniform_' in case
+                    or ('int32' not in comparison_types and '_varying_int32_' in case)]
+    elif combined:
+        controls = [case for case in CASES if '_uniform_' in case]
+    else:
+        controls = [case for case in CASES if f'_varying_{element_type}_' not in case and case not in mixed]
     out.mkdir(parents=True, exist_ok=False)
-    benchmark = source / 'benchmarks/01_trivial/03_popcnt'
-    common = source / 'benchmarks/common.h'
+    benchmark_source = source if benchmark_source is None else benchmark_source
+    benchmark = benchmark_source / 'benchmarks/01_trivial/03_popcnt'
+    common = benchmark_source / 'benchmarks/common.h'
     config = build / 'benchmarks/config.h'
     include = source / 'benchmarks/vendor/google/benchmark/include'
     library = build / 'benchmarks/vendor/google/benchmark/src/libbenchmark.a'
@@ -45,7 +91,7 @@ def evaluate(source, build, llvm, baseline, candidate, oracles, out, *,
     inputs = [*sources, library, baseline, candidate, *oracles, cxx, nm]
     hashes = {str(path): runner.sha256(path) for path in inputs}
     commands = []
-    manifest = dict(target=target, element_type=element_type, sha256=hashes, commands=commands)
+    manifest = dict(target=target, element_type=element_type, combined=combined, sha256=hashes, commands=commands)
     manifest_path = out / 'build.json'
 
     def stage(label, argv):
@@ -111,7 +157,9 @@ def evaluate(source, build, llvm, baseline, candidate, oracles, out, *,
             raise ValueError('upstream benchmark inputs changed during preparation')
         manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
 
-    job = dict(hypothesis='Patched ISPC improves the official varying int64 POPCNT benchmark',
+    scope = (' and '.join(sorted(comparison_types)) if comparison_types is not None
+             else 'int32 and int64' if combined else element_type)
+    job = dict(hypothesis=f'Patched ISPC improves the official varying {scope} POPCNT benchmark',
                baseline_revision=hashes[str(baseline)], candidate_revision=hashes[str(candidate)],
                cpu=cpu, pairs=pairs, min_time=min_time, min_gain=min_gain, max_regression=max_regression,
                timeout=timeout, metric='cpu_time', expected_cases=CASES, control_cases=controls,

@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 
+import campaign_graph
 import campaign_webhook
 import dispatch_agy
 import evaluate
@@ -91,7 +92,7 @@ def executable(name):
 
 
 def pins(plan):
-    paths = [Path(__file__).resolve(), variants.FRAME, Path(variants.__file__),
+    paths = [Path(__file__).resolve(), Path(campaign_graph.__file__).resolve(), variants.FRAME, Path(variants.__file__),
              Path(dispatch_agy.__file__), Path(runner.__file__), Path(screen.__file__),
              LAB / screen.FIXTURES[FIXTURE]["harness"], Path(plan["compiler"]), Path(plan["objcopy"])]
     if backend(plan) == "agy":
@@ -1096,16 +1097,23 @@ def run_campaign(directory, plan, state):
     except DeadlineExceeded:
         stop_budget()
         return
-    while True:
+    row = None
+    round_dir = None
+    baseline_program = None
+    baseline_dir = None
+    baseline = None
+
+    def prepare():
+        nonlocal row, round_dir, baseline_program, baseline_dir, baseline
         if time.time() >= plan["deadline"]:
             stop_budget()
-            return
+            return False
         if state["rounds"] and "outcome" not in state["rounds"][-1]:
             row = state["rounds"][-1]
         else:
             if len(state["rounds"]) >= plan["round_limit"]:
                 stop("round_limit")
-                return
+                return False
             row = dict(round=len(state["rounds"]) + 1, incumbent=state["incumbent"], variants=[])
             state["rounds"].append(row)
             checkpoint()
@@ -1119,36 +1127,46 @@ def run_campaign(directory, plan, state):
             baseline = kernel_binary(baseline_dir, baseline_program, plan)
         except DeadlineExceeded:
             stop_budget()
-            return
+            return False
+        return True
+
+    def propose_round():
         if "analysis" in plan and "incumbent_analysis" not in row and not row.get("admitted") \
                 and not (round_dir / "dispatch-started.json").exists():
-            # Frozen into the ledger before the proposal request so the packet stays verifiable.
+            # Freeze this in the ledger before sending the proposal request.
             row["incumbent_analysis"] = incumbent_analysis(baseline_dir, plan)
             checkpoint()
-        if not row.get("admitted"):
-            try:
-                row["variants"] = admit(propose(round_dir, plan, baseline_program, state["rounds"]),
-                                        plan["variants_per_round"])
-            except DeadlineExceeded:
-                stop_budget()
-                return
-            except AgentTimeout as error:
-                row.update(outcome="agent_timeout", reason=str(error))
-                stop("agent_timeout")
-                return
-            except ValueError as error:
-                row.update(outcome="agent_failure", reason=str(error))
-                stop("agent_failure")
-                return
-            row["admitted"] = True
-            checkpoint()
+        if row.get("admitted"):
+            return True
+        try:
+            row["variants"] = admit(propose(round_dir, plan, baseline_program, state["rounds"]),
+                                    plan["variants_per_round"])
+        except DeadlineExceeded:
+            stop_budget()
+            return False
+        except AgentTimeout as error:
+            row.update(outcome="agent_timeout", reason=str(error))
+            stop("agent_timeout")
+            return False
+        except ValueError as error:
+            row.update(outcome="agent_failure", reason=str(error))
+            stop("agent_failure")
+            return False
+        row["admitted"] = True
+        checkpoint()
+        return True
+
+    def evaluate_round():
         for item in row["variants"]:
             try:
                 run_trial(directory, state, item, plan, baseline)
             except DeadlineExceeded:
                 stop_budget()
-                return
+                return False
             checkpoint()
+        return True
+
+    def decide():
         outcome, winner = round_decision(row)
         row["outcome"] = outcome
         if winner is not None:
@@ -1157,12 +1175,15 @@ def run_campaign(directory, plan, state):
         state["no_progress"] = state["no_progress"] + 1 if outcome == "no_promotion" else 0
         checkpoint()
         if not row["variants"]:
-            # The agent found no untested mechanism; repeating the same packet cannot add evidence.
             stop("exhausted")
-            return
+            return False
         if patience and state["no_progress"] >= patience:
             stop("converged")
-            return
+            return False
+        return True
+
+    campaign_graph.run_rounds(prepare=prepare, propose=propose_round, evaluate=evaluate_round,
+                              decide=decide, round_limit=plan["round_limit"])
 
 
 def main(argv=None):
