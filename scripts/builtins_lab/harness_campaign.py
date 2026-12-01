@@ -13,7 +13,7 @@ import subprocess
 import time
 
 from langgraph.checkpoint.sqlite import SqliteSaver
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 import benchmark_gate
 import campaign_graph
@@ -36,6 +36,28 @@ class CampaignConfig(BaseModel):
     agent_timeout: int = Field(default=360, ge=30, le=900)
     research: ResearchConfig | None = None
     prior_evaluations: list[Path] = Field(default_factory=list, max_length=8)
+    # Screen every candidate cheaply and confirm only screen survivors. The
+    # config digest is frozen, so a campaign keeps the graph it started with.
+    staged: StrictBool = False
+
+
+SCREEN_PROCEEDS = frozenset({'screen_pass', 'screen_uncertain'})
+SCREEN_STATUSES = SCREEN_PROCEEDS | {'screen_regression', 'duplicate_emission', 'no_material_improvement',
+                                     'deferred_noisy_baseline', 'failed'}
+CONFIRM_STATUSES = frozenset({'confirmed_for_review', 'regression', 'control_moved', 'no_material_improvement',
+                              'deferred_noisy_baseline', 'aa_gate_failed', 'inconclusive', 'failed'})
+# Final staged verdict -> replay actions. Only confirmation yields confirmed_for_review.
+STAGED_ACTIONS = {
+    'confirmed_for_review': ('request_review', 'select_next_cell'),
+    'regression': ('request_proposal',),
+    'screen_regression': ('request_proposal',),
+    'control_moved': ('request_proposal',),
+    'duplicate_emission': ('request_proposal',),
+    'no_material_improvement': ('request_proposal',),
+    'deferred_noisy_baseline': ('defer_baseline',),
+    'aa_gate_failed': ('defer_baseline',),
+    'inconclusive': ('select_next_cell',),
+}
 
 
 class Proposal(BaseModel):
@@ -135,6 +157,8 @@ class PacketCampaign:
             prior = dict(round=row['number'], verdict=row['verdict'], report=row.get('report'))
             if 'evidence_plan' in row:
                 prior['evidence_plan'] = row['evidence_plan']
+            if 'screen' in row:
+                prior['screen'] = row['screen']['verdict']
             reports.append(prior)
         previous_report = next((Path(row['report']) for row in reversed(history) if row.get('report')), None)
         context = self.directory / 'context'
@@ -221,29 +245,37 @@ class PacketCampaign:
         save(self.state_path, self.state)
         return True
 
-    def evaluate(self):
+    def duplicate_patch(self):
         if any(self.row['patch_sha256'] == row['patch_sha256'] for row in self.state['rounds'][:-1]):
             self.row['verdict'] = 'duplicate_patch'
             save(self.state_path, self.state)
             return True
-        destination = self.directory / 'evaluation'
+        return False
+
+    def retained_binaries(self):
+        same_fixture = (
+            path for path in self.config.prior_evaluations
+            if json.loads(path.read_bytes()).get('fixture_packet', {}).get('sha256')
+            == self.policy['packet_sha256']
+        )
+        built = (Path(row['screen']['report'] if 'screen' in row else row['report'])
+                 for row in self.state['rounds'][:-1] if 'screen' in row or 'report' in row)
+        return tuple(path for path in (*same_fixture, *built)
+                     if (path.parent / 'candidate-contexts/builtin-contexts').is_file())
+
+    def run_effect(self, stage, action, identity, effect):
+        """Run one claimed evaluator effect at most once and return its finished report.
+
+        A claim without a finished report is ambiguous and stops the campaign
+        as dispatch_unverified instead of running the effect again.
+        """
+        destination = self.directory / stage
         report = destination / 'evaluation.json'
         if not report.is_file() and time.time() < self.state['deadline']:
-            identity = evaluate.fingerprint(dict(request=self.row['request'], patch=self.row['patch_sha256']))
-            if not destination.exists() and claim(self.database, str(self.row['number']), 'evaluate_candidate', identity):
+            if not destination.exists() and claim(self.database, str(self.row['number']), action,
+                                                  evaluate.fingerprint(identity)):
                 try:
-                    runner = evaluate.Evaluation(self.policy, self.row['request'], self.config.worker, destination)
-                    same_fixture = (
-                        path for path in self.config.prior_evaluations
-                        if json.loads(path.read_bytes()).get('fixture_packet', {}).get('sha256')
-                        == self.policy['packet_sha256']
-                    )
-                    archives = [*same_fixture, *(Path(row['report']) for row in self.state['rounds'][:-1]
-                                                  if 'report' in row)]
-                    runner.prior_evaluations = tuple(
-                        path for path in archives if (path.parent / 'candidate-contexts/builtin-contexts').is_file()
-                    )
-                    runner.evaluate()
+                    effect(destination)
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                     if not report.is_file() or not json.loads(report.read_bytes()).get('finished'):
                         return self.stop('evaluation_failed', evidence=str(report), reason=str(error))
@@ -257,6 +289,69 @@ class PacketCampaign:
         if (result.get('request') != self.row['request'] or result.get('policy') != self.policy
                 or result.get('patch_sha256') != self.row['patch_sha256']):
             raise ValueError('evaluation report disagrees with the frozen round')
+        return report, result
+
+    def evaluate(self):
+        if self.duplicate_patch():
+            return True
+
+        def effect(destination):
+            runner = evaluate.Evaluation(self.policy, self.row['request'], self.config.worker, destination)
+            runner.prior_evaluations = self.retained_binaries()
+            runner.evaluate()
+
+        outcome = self.run_effect('evaluation', 'evaluate_candidate',
+                                  dict(request=self.row['request'], patch=self.row['patch_sha256']), effect)
+        if not outcome:
+            return False
+        report, result = outcome
+        self.row.update(report=str(report), report_sha256=digest_file(report), verdict=result['status'])
+        save(self.state_path, self.state)
+        return True
+
+    def stage_identity(self, phase, **extra):
+        return dict(phase=phase, request=self.row['request'], patch=self.row['patch_sha256'],
+                    policy=evaluate.fingerprint(self.policy), **extra)
+
+    def screen(self):
+        if self.duplicate_patch():
+            return 'decide'
+        if 'screen' not in self.row:
+            outcome = self.run_effect('screen', 'screen_candidate', self.stage_identity('screen'),
+                                      lambda destination: evaluate.evaluate_screen(
+                                          self.policy, self.row['request'], self.config.worker, destination,
+                                          prior_evaluations=self.retained_binaries()))
+            if not outcome:
+                return False
+            report, result = outcome
+            if (result.get('phase') != 'screen' or result['status'] not in SCREEN_STATUSES
+                    or result.get('fixture_packet', {}).get('sha256') != self.policy['packet_sha256']):
+                raise ValueError('screen report disagrees with the frozen round')
+            self.row['screen'] = dict(report=str(report), report_sha256=digest_file(report), verdict=result['status'])
+            if result['status'] not in SCREEN_PROCEEDS:
+                self.row.update(report=str(report), report_sha256=self.row['screen']['report_sha256'],
+                                verdict=result['status'])
+            save(self.state_path, self.state)
+        return 'confirm' if self.row['screen']['verdict'] in SCREEN_PROCEEDS else 'decide'
+
+    def confirm(self):
+        if 'report' in self.row:
+            return True
+        screen = self.row['screen']
+        if digest_file(Path(screen['report'])) != screen['report_sha256']:
+            raise ValueError('retained screen report changed')
+        outcome = self.run_effect('confirmation', 'confirm_candidate',
+                                  self.stage_identity('confirm', screen=screen['report_sha256']),
+                                  lambda destination: evaluate.confirm_screened(
+                                      self.policy, self.row['request'], self.config.worker,
+                                      Path(screen['report']), destination))
+        if not outcome:
+            return False
+        report, result = outcome
+        if (result.get('phase') == 'screen' or result['status'] not in CONFIRM_STATUSES
+                or result.get('fixture_packet', {}).get('sha256') != self.policy['packet_sha256']
+                or result.get('screen_report_sha256', screen['report_sha256']) != screen['report_sha256']):
+            raise ValueError('confirmation report disagrees with the screened round')
         self.row.update(report=str(report), report_sha256=digest_file(report), verdict=result['status'])
         save(self.state_path, self.state)
         return True
@@ -269,8 +364,11 @@ class PacketCampaign:
             return True
         if verdict == 'failed':
             return self.stop('evaluation_failed', evidence=self.row['report'])
-        evidence = read_evidence(self.state['cell'], Path(self.row['report']))
-        actions = replay(self.database, f"verdict-{self.row['number']}", evidence)['actions']
+        if self.config.staged:
+            actions = list(STAGED_ACTIONS[verdict])
+        else:
+            evidence = read_evidence(self.state['cell'], Path(self.row['report']))
+            actions = replay(self.database, f"verdict-{self.row['number']}", evidence)['actions']
         self.row['actions'] = actions
         if 'request_proposal' in actions:
             save(self.state_path, self.state)
@@ -294,6 +392,8 @@ def run_campaign(config_path, output, *, research_only=False, research_import=No
                 leader.evidence = (config_path.parent / leader.evidence).resolve()
     elif research_only or research_import or research_brief:
         raise ValueError('research commands require a research configuration')
+    if config.staged and not all(hasattr(evaluate, name) for name in ('evaluate_screen', 'confirm_screened')):
+        raise ValueError('staged campaigns require evaluate.evaluate_screen and evaluate.confirm_screened')
     policy_path = (config_path.parent / config.policy).resolve(strict=True)
     prompt_path = (config_path.parent / config.prompt).resolve(strict=True)
     policy_bytes, prompt_bytes = policy_path.read_bytes(), prompt_path.read_bytes()
@@ -327,8 +427,9 @@ def run_campaign(config_path, output, *, research_only=False, research_import=No
             if state['inputs'] != inputs:
                 raise ValueError('frozen campaign inputs changed')
             for row in state['rounds']:
-                if 'report' in row and digest_file(Path(row['report'])) != row['report_sha256']:
-                    raise ValueError('retained evaluation report changed')
+                for receipt in (row, row.get('screen', {})):
+                    if 'report' in receipt and digest_file(Path(receipt['report'])) != receipt['report_sha256']:
+                        raise ValueError('retained evaluation report changed')
         else:
             if any(path.name != 'campaign.lock' for path in output.iterdir()):
                 raise ValueError('new campaign requires an empty output directory')
@@ -351,7 +452,9 @@ def run_campaign(config_path, output, *, research_only=False, research_import=No
             save(state_path, state)
         with SqliteSaver.from_conn_string(str(campaign.database)) as checkpoints:
             campaign_graph.run_rounds(prepare=campaign.prepare, propose=campaign.propose,
-                                      evaluate=campaign.evaluate, decide=campaign.decide,
+                                      evaluate=campaign.screen if config.staged else campaign.evaluate,
+                                      confirm=campaign.confirm if config.staged else None,
+                                      decide=campaign.decide,
                                       round_limit=config.rounds, checkpointer=checkpoints,
                                       startup=(lambda: campaign.advance_research(start=True))
                                       if campaign.research else None)
