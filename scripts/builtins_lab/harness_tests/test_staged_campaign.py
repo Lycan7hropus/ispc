@@ -76,7 +76,7 @@ class FakeEvaluator:
         screened = json.loads(screen_report.read_bytes())
         assert screened['status'] in campaign.SCREEN_PROCEEDS, screened['status']
         return self.run('confirmation', self.confirmations, policy, request, out,
-                        screen_report_sha256=campaign.digest_file(screen_report))
+                        screened=dict(report=str(screen_report), sha256=campaign.digest_file(screen_report)))
 
     def count(self, phase):
         return sum(1 for name, _ in self.calls if name == phase)
@@ -257,7 +257,9 @@ class StagedCampaignTests(unittest.TestCase):
             ('confirmation', other_policy),
             ('confirmation', lambda report: dict(report, phase='screen')),
             ('confirmation', lambda report: dict(report, status='screen_pass')),
-            ('confirmation', lambda report: dict(report, screen_report_sha256='0' * 64)),
+            ('confirmation', lambda report: dict(report, screened=dict(report['screened'], sha256='0' * 64))),
+            ('confirmation', lambda report: dict(report, screened={})),
+            ('confirmation', lambda report: dict(report, screened=dict(report['screened'], report='other.json'))),
         )
         for index, (phase, mutate) in enumerate(cases):
             with self.subTest(case=index, phase=phase):

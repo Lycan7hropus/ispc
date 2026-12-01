@@ -290,6 +290,16 @@ class ConfirmationTests(unittest.TestCase):
         self.assertTrue(all(path.startswith(screen_dir) for pair in lab.timed_binaries[1:] for path in pair))
         self.assertEqual(report['screened']['sha256'], digest(screen_report))
 
+    def test_repeat_confirmation_refuses_changed_screen_receipt(self):
+        lab = Lab(self.root, timing=['candidate_for_confirmation'] * 3)
+        _, screen_report = lab.screened()
+        result, confirm_path = self.confirm(lab, screen_report)
+        args = result['policy'], result['request'], 'bench', screen_report, confirm_path.parent
+        self.assertEqual(evaluate.confirm_screened(*args), result)
+        screen_report.write_text(screen_report.read_text() + '\n')
+        with self.assertRaisesRegex(ValueError, 'confirmed a different screen report'):
+            evaluate.confirm_screened(*args)
+
     def test_confirmation_refuses_changed_artifacts(self):
         lab = Lab(self.root, timing=['candidate_for_confirmation'] * 3)
         _, screen_report = lab.screened()

@@ -348,9 +348,11 @@ class PacketCampaign:
         if not outcome:
             return False
         report, result = outcome
-        if (result.get('phase') == 'screen' or result['status'] not in CONFIRM_STATUSES
+        screened = result.get('screened', {})
+        if (result.get('phase') != 'confirmation' or result['status'] not in CONFIRM_STATUSES
                 or result.get('fixture_packet', {}).get('sha256') != self.policy['packet_sha256']
-                or result.get('screen_report_sha256', screen['report_sha256']) != screen['report_sha256']):
+                or screened.get('report') != screen['report']
+                or screened.get('sha256') != screen['report_sha256']):
             raise ValueError('confirmation report disagrees with the screened round')
         self.row.update(report=str(report), report_sha256=digest_file(report), verdict=result['status'])
         save(self.state_path, self.state)

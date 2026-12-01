@@ -852,7 +852,9 @@ def confirm_screened(policy, request, worker, screen_report_path, out):
     screen_report_path = Path(screen_report_path).resolve()
     existing = finished_report(out, 'confirmation', policy, request)
     if existing:
-        if existing.get('screened', {}).get('report') != str(screen_report_path):
+        screened = existing.get('screened', {})
+        if (screened.get('report') != str(screen_report_path)
+                or screened.get('sha256') != runner.sha256(screen_report_path)):
             raise ValueError(f'{out} confirmed a different screen report')
         return existing
     return Evaluation(policy, request, worker, Path(out)).confirm(screen_report_path)
