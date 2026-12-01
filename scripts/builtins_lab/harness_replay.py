@@ -19,7 +19,8 @@ from pydantic import BaseModel, ConfigDict
 # and dispatch refuse it. A failed evaluation stops the campaign elsewhere.
 Verdict = Literal['confirmed_for_review', 'regression', 'control_moved', 'aa_gate_failed',
                   'no_material_improvement', 'duplicate_emission', 'inconclusive',
-                  'screen_regression', 'deferred_noisy_baseline']
+                  'screen_regression', 'deferred_noisy_baseline',
+                  'validated_for_review', 'holdout_pending', 'finalist_rejected']
 Action = Literal['research_brief', 'deep_research', 'request_review', 'select_next_cell', 'request_proposal', 'defer_baseline']
 
 
@@ -96,6 +97,10 @@ def build_graph(checkpointer: SqliteSaver, pause: bool):
         # Staged screen verdicts reuse the nodes of their full-protocol equivalents.
         'screen_regression': 'regression',
         'deferred_noisy_baseline': 'aa_gate_failed',
+        # Finalist validation: suites passed (holdout optional) or the finalist was rejected.
+        'validated_for_review': 'confirmed_for_review',
+        'holdout_pending': 'confirmed_for_review',
+        'finalist_rejected': 'regression',
     }
     nodes = {
         'confirmed_for_review': confirmed, 'regression': regressed,
