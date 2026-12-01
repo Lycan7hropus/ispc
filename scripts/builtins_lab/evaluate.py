@@ -5,6 +5,17 @@
 
 python3 scripts/builtins_lab/evaluate.py request.json --policy policy.json \
     --worker worker-1 --output /absolute/new/attempt
+
+The default (--stage full) runs every gate in one attempt. The two-stage path
+for packet policies with paired T1 rejects cheaply first:
+
+  --stage screen   build, compile-only fixtures, emission dedup, independent
+                   oracle, then the policy's bounded "screen" timing profile.
+  --stage confirm  --screen-report SCREEN/evaluation.json: full discovery,
+                   confirmation and benchmark gate on the hash-verified
+                   binaries retained by a screen_pass or screen_uncertain screen.
+
+Neither stage runs the full compiler suite; that is finalist validation.
 """
 
 import argparse
@@ -19,6 +30,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 import run as runner
 import fixture_packet
@@ -31,7 +43,20 @@ TOOLS = ('run.py', 'validate_shuffle.py', 'build_shuffle_bench.py', 'evaluate.py
 POLICY_KEYS = {'repo', 'baseline_revision', 'llvm', 'cache', 'type', 'cpu',
                'runs', 'repetitions', 'min_gain', 'max_regression', 'jobs', 'timeout',
                'packet', 'packet_sha256', 'protocol', 'pairs', 'layout_pad', 'benchmark_gate', 'aa_recovery_cpu',
-               *benchmark_gate.LEGACY_KEYS}
+               'screen', *benchmark_gate.LEGACY_KEYS}
+LIBRARY = 'benchmarks/vendor/google/benchmark/src/libbenchmark.a'
+# Screen dispositions that may proceed to confirm_screened; every other screen status is final.
+SCREEN_PROCEEDS = ('screen_pass', 'screen_uncertain')
+SCREEN_STATUS = {'candidate_for_confirmation': 'screen_pass', 'regression': 'screen_regression',
+                 'aa_gate_failed': 'deferred_noisy_baseline'}
+# Report fields a confirmation must share with the screen it continues.
+FROZEN_FIELDS = ('policy', 'request', 'patch_sha256', 'toolchain', 'shared_libraries',
+                 'evaluator_sha256', 'worker', 'fixture_packet')
+RETAINED_DIRECTORIES = ('baseline-validation', 'baseline-contexts', 'candidate-validation', 'candidate-contexts')
+REQUIRED_ARTIFACTS = frozenset({'candidate.patch', 'candidate-ispc', 'baseline-validation/fixture.json',
+                                'baseline-validation/validate-builtin', 'candidate-validation/validate-builtin',
+                                'baseline-contexts/contexts.o', 'baseline-contexts/builtin-contexts',
+                                'candidate-contexts/builtin-contexts'})
 LIT_RESULT = re.compile(r'^(FAIL|XPASS|TIMEOUT|UNRESOLVED): ispc :: (\S+)', re.MULTILINE)
 # utils/lit prints 'Testing Time:' and then one count per non-empty status once every test has run.
 LIT_DONE = re.compile(r'^Testing Time: ', re.MULTILINE)
@@ -116,6 +141,31 @@ def validate_policy(policy):
         pad = policy.get('layout_pad')
         if type(pad) is not int or not 1 <= pad <= 4096 or pad % 64 == 0:
             raise ValueError('layout_pad must be 1..4096 bytes and not a multiple of 64')
+    if 'screen' in policy:
+        profile = policy['screen']
+        if policy.get('protocol') != 'paired':
+            raise ValueError('screen profile requires paired T1')
+        if not isinstance(profile, dict) or set(profile) != {'pairs', 'cases'}:
+            raise ValueError('screen profile must contain exactly pairs and cases')
+        if type(profile['pairs']) is not int or not paired.MIN_PAIRS <= profile['pairs'] <= policy['pairs']:
+            raise ValueError(f'screen pairs must be an integer from {paired.MIN_PAIRS} to the policy pairs')
+        cases = profile['cases']
+        if (not isinstance(cases, list) or len(cases) < 2 or len(set(cases)) != len(cases)
+                or not all(isinstance(case, str) and case for case in cases)):
+            raise ValueError('screen cases must declare at least two distinct labels')
+
+
+def screen_disposition(measurement, min_gain):
+    """Map a short paired screen to a disposition; anything inconclusive defers to confirmation."""
+    status = measurement['status']
+    if status in SCREEN_STATUS:
+        return SCREEN_STATUS[status]
+    eligible = [row for row in measurement['cases']
+                if not row['control'] and row['name'] not in measurement['regression_only_cases']]
+    # Reject as neutral only when every eligible CI rules out even the smallest frozen gain.
+    if status == 'no_material_improvement' and eligible and all(row['ci95'][0] > 1 - min_gain for row in eligible):
+        return 'no_material_improvement'
+    return 'screen_uncertain'
 
 
 def validate_request(request):
@@ -200,6 +250,11 @@ class Evaluation:
         self.gate = benchmark_gate.selected(policy)
         if self.packet:
             benchmark_gate.validate_packet(self.gate, self.packet['manifest'], policy)
+        if 'screen' in policy:
+            labels = set(policy['screen']['cases'])
+            if (not labels <= set(self.packet['manifest']['cases'])
+                    or all(label.startswith('control_') for label in labels)):
+                raise ValueError('screen cases must be packet cases including a non-control label')
         self.patch = self.out / 'candidate.patch'
         shutil.copyfile(request['patch'], self.patch)
         allowed = self.packet['manifest']['allowed_paths'] if self.packet else ALLOWED
@@ -266,8 +321,12 @@ class Evaluation:
         env['CPATH'] = '/usr/include/x86_64-linux-gnu'
         env.update(environment or {})
         record['environment'] = {'CPATH': env['CPATH'], **(environment or {})}
-        runner.execute(record['argv'], self.out / f'{label}.log',
-                       timeout or self.policy['timeout'], cwd=cwd or self.source, env=env)
+        started = time.monotonic()
+        try:
+            runner.execute(record['argv'], self.out / f'{label}.log',
+                           timeout or self.policy['timeout'], cwd=cwd or self.source, env=env)
+        finally:
+            record['seconds'] = round(time.monotonic() - started, 3)
 
     def stage_lit(self, label):
         """check-all that may fail only by listed lit tests; returns their sorted names."""
@@ -289,23 +348,25 @@ class Evaluation:
         draft.write_text(json.dumps(self.report, indent=2) + '\n')
         draft.replace(self.out / 'evaluation.json')
 
+    def check_worker(self):
+        existing = json.loads((self.home / 'worker.json').read_text())
+        existing.pop('evaluator', None)
+        if existing != self.identity:
+            raise ValueError('worker identity differs')
+        if self.git('rev-parse', 'HEAD') != self.policy['baseline_revision']:
+            raise ValueError('worker checkout moved from pinned baseline')
+        if self.git('status', '--porcelain', '--untracked-files=normal'):
+            raise ValueError('worker checkout has changes; inspect before reusing it')
+
     def prepare(self):
         marker = self.home / 'worker.json'
-        if marker.exists():
-            existing = json.loads(marker.read_text())
-            existing.pop('evaluator', None)
-            if existing != self.identity:
-                raise ValueError('worker identity differs')
-        else:
+        if not marker.exists():
             if self.source.exists():
                 raise ValueError('refusing to reuse an unowned checkout')
             self.stage('worktree', ['git', '-C', self.repo, 'worktree', 'add', '--detach',
                                    self.source, self.policy['baseline_revision']], cwd=self.repo)
             marker.write_text(json.dumps(self.identity, indent=2) + '\n')
-        if self.git('rev-parse', 'HEAD') != self.policy['baseline_revision']:
-            raise ValueError('worker checkout moved from pinned baseline')
-        if self.git('status', '--porcelain', '--untracked-files=normal'):
-            raise ValueError('worker checkout has changes; inspect before reusing it')
+        self.check_worker()
         self.originals = {name: (self.source / name).read_bytes() for name in self.paths}
         self.stage('patch-check', ['git', '-C', self.source, 'apply', '--check', self.patch])
         ready = self.home / 'baseline.json'
@@ -341,13 +402,17 @@ class Evaluation:
             return sorted(self.packet['manifest']['cases' if confirmation else 'discovery_cases'])
         return expected_cases(confirmation)
 
+    def artifact(self, name):
+        """Compiled fixtures live in this attempt, or in the screen a confirmation continues."""
+        return getattr(self, 'fixture_root', self.out) / name
+
     def benchmark_binary(self, label):
         name = 'builtin-contexts' if getattr(self, 'packet', None) else 'shuffle-contexts'
-        return self.out / f'{label}-contexts' / name
+        return self.artifact(f'{label}-contexts') / name
 
     def oracle_binary(self, label):
         name = 'validate-builtin' if getattr(self, 'packet', None) else 'validate-shuffle'
-        return self.out / f'{label}-validation' / name
+        return self.artifact(f'{label}-validation') / name
 
     def packet_command(self, compiler, validation, contexts, target=None, compile_only=False):
         command = ['python3', self.tools / 'fixture_packet.py', '--packet', self.tools / 'packet/packet.json',
@@ -356,10 +421,12 @@ class Evaluation:
                    '--target', target or self.target, '--timeout', str(self.policy['timeout'])]
         return command + (['--compile-only'] if compile_only else [])
 
-    def fixtures(self, label, compiler):
+    def fixtures(self, label, compiler, compile_only=False):
         if self.packet:
             self.stage(f'{label}-fixture', self.packet_command(compiler,
-                self.out / f'{label}-validation', self.out / f'{label}-contexts'))
+                self.out / f'{label}-validation', self.out / f'{label}-contexts', compile_only=compile_only))
+            if compile_only:
+                return
         else:
             self.stage(f'{label}-oracle', ['python3', self.tools / 'validate_shuffle.py',
                 '--ispc', compiler, '--cxx', self.llvm / 'clang++',
@@ -368,7 +435,17 @@ class Evaluation:
                 '--ispc', compiler, '--cxx', self.llvm / 'clang++', '--build', self.build,
                 '--source-root', self.source, '--type', self.policy['type'],
                 '--output', self.out / f'{label}-contexts'])
-        rows = (self.out / f'{label}-contexts/preflight.log').read_text().splitlines()
+        self.check_inventory(label, self.out / f'{label}-contexts/preflight.log')
+
+    def run_fixture(self, label):
+        """Runtime half of a compile-only packet fixture: the independent oracle, then the inventory."""
+        self.stage(f'{label}-oracle-run', [self.oracle_binary(label)], cwd=self.out)
+        self.stage(f'{label}-preflight', [self.benchmark_binary(label), '--benchmark_list_tests=true'],
+                   cwd=self.out)
+        self.check_inventory(label, self.out / f'{label}-preflight.log')
+
+    def check_inventory(self, label, preflight):
+        rows = preflight.read_text().splitlines()
         if sorted(rows) != self.cases(True):
             raise ValueError(f'{label}: benchmark inventory differs from fixed evaluator')
         for confirmation in (False, True):
@@ -395,6 +472,11 @@ class Evaluation:
     def build_candidate(self):
         self.compile_candidate()
         self.fixtures('candidate', self.out / 'candidate-ispc')
+        self.compile_inherited()
+        self.check_harness_sources()
+        self.compiler_tests()
+
+    def compile_inherited(self):
         if self.packet:
             for inherited in fixture_packet.INHERITED_TARGETS.get(self.target, ()):
                 self.stage('candidate-vnni-compile', self.packet_command(self.out / 'candidate-ispc',
@@ -405,10 +487,14 @@ class Evaluation:
                 '--ispc', self.out / 'candidate-ispc', '--cxx', self.llvm / 'clang++',
                 '--target', 'avx2vnni-i32x8', '--compile-only',
                 '--output', self.out / 'candidate-vnni-unverified'])
+
+    def check_harness_sources(self):
         for name in ('contexts.ispc', 'contexts.cpp'):
             if runner.sha256(self.out / 'baseline-contexts' / name) != runner.sha256(self.out / 'candidate-contexts' / name):
                 raise ValueError('baseline and candidate harness sources differ')
-        known = self.report.get('baseline', {}).get('lit_failures', [])
+
+    def compiler_tests(self):
+        known =self.report.get('baseline', {}).get('lit_failures', [])
         new_failures = sorted(set(self.stage_lit('candidate-lit')) - set(known))
         if new_failures:
             raise ValueError('candidate introduces lit failures: ' + ', '.join(new_failures))
@@ -423,11 +509,13 @@ class Evaluation:
             timeout=self.policy['timeout'], environment={'ISPC_HOME': str(self.build / 'bin'),
                 'PATH': str(self.llvm) + os.pathsep + os.environ.get('PATH', '')})
 
-    def measure(self, confirmation=False):
-        label = 'confirmation' if confirmation else 'discovery'
+    def measure(self, confirmation=False, screen=None):
+        """Paired discovery, confirmation or a bounded screen (discovery protocol on the profile's labels)."""
+        label = 'screen' if screen else 'confirmation' if confirmation else 'discovery'
         print(label, flush=True)
+        started = time.monotonic()
         job = {key: self.policy[key] for key in ('cpu', 'runs', 'repetitions', 'min_gain', 'max_regression')}
-        cases = self.cases(confirmation)
+        cases = sorted(screen['cases']) if screen else self.cases(confirmation)
         job.update(hypothesis=self.request['hypothesis'], baseline_revision=self.policy['baseline_revision'],
                    candidate_revision=self.policy['baseline_revision'] + '+patch-' + self.report['patch_sha256'],
                    baseline=str(self.benchmark_binary('baseline')),
@@ -443,7 +531,7 @@ class Evaluation:
             regression_only = benchmark_gate.regression_only_cases(self.policy, controls)
             if regression_only:
                 job['regression_only_cases'] = regression_only
-            job.update(pairs=self.policy['pairs'],
+            job.update(pairs=screen['pairs'] if screen else self.policy['pairs'],
                        control_cases=[case for case in controls if case not in regression_only])
             if confirmation:
                 job['cpu'] = self.report['discovery']['measurement_cpu']
@@ -456,26 +544,31 @@ class Evaluation:
         directory.mkdir()
         if paired_protocol:
             result = paired.experiment(job, directory, self.report.get('frozen_thresholds') if confirmation else None)
-            if not confirmation and 'thresholds' in result:
+            if label == 'discovery' and 'thresholds' in result:
                 self.report['frozen_thresholds'] = result['thresholds']
         else:
             result = runner.experiment(job, directory)
-        self.report[label] = dict(status=result['status'], report=str(directory / 'report.json'))
+        self.report[label] = dict(status=result['status'], report=str(directory / 'report.json'),
+                                  seconds=round(time.monotonic() - started, 3))
         if paired_protocol:
             self.report[label].update(measurement_cpu=result['measurement_cpu'],
                                       aa_gate=result.get('aa_gate'), aa_attempts=[
                                           dict(cpu=attempt['cpu'], **attempt['gate'])
                                           for attempt in result.get('aa_attempts', [])])
+        if screen:
+            self.report[label].update(regression_only_cases=job.get('regression_only_cases', []), cases=[
+                {key: row[key] for key in ('name', 'status', 'control', 'trimmed_mean_ratio', 'ci95')}
+                for row in result.get('cases', [])])
         self.save()
         return result['status']
 
     def layout_binary(self):
         """Baseline contexts relinked with layout_pad bytes in front of the ISPC object."""
-        fixture = json.loads((self.out / 'baseline-validation/fixture.json').read_text())
+        fixture = json.loads(self.artifact('baseline-validation/fixture.json').read_text())
         links = [command['argv'] for command in fixture['commands'] if command['label'] == 'contexts-link']
         if len(links) != 1:
             raise ValueError('cannot find the baseline contexts link command')
-        argv, contexts = list(links[0]), self.out / 'baseline-contexts'
+        argv, contexts = list(links[0]), self.artifact('baseline-contexts')
         directory = self.out / 'baseline-layout'
         directory.mkdir()
         pad = directory / 'layout_pad.S'
@@ -526,7 +619,7 @@ class Evaluation:
         recovery_cpu = self.policy.get('aa_recovery_cpu')
         try:
             result = adapter.evaluate(
-                self.source, self.build, self.llvm, self.home / 'baseline-ispc', self.out / 'candidate-ispc',
+                self.source, self.build, self.llvm, self.home / 'baseline-ispc', self.artifact('candidate-ispc'),
                 [self.oracle_binary(label) for label in ('baseline', 'candidate')], directory,
                 cpu=cpu, aa_recovery_cpu=recovery_cpu if recovery_cpu != cpu else None,
                 target=self.target, element_type=self.policy['type'],
@@ -565,40 +658,42 @@ class Evaluation:
         other = {label for label, value in hashes.items() if label != 'candidate' and value == hashes['candidate']}
         return sorted(other) or None
 
-    def evaluate(self):
-        gate = getattr(self, 'gate', None)
-        if gate:
-            self.report[gate[0]] = dict(status='skipped', reason='requires a qualifying T1 confirmation')
+    def emission_verdict(self):
+        """duplicate_emission or no_material_improvement when timing cannot show anything new."""
+        self.report['caller_assembly_sha256'] = {
+            label: runner.sha256(self.out / f'{label}-contexts/contexts.s') for label in ('baseline', 'candidate')}
+        duplicates = self.check_prior_emissions()
+        if duplicates:
+            self.report['duplicates'] = duplicates
+            return 'duplicate_emission'
+        if len(set(self.report['caller_assembly_sha256'].values())) == 1:
+            self.report['reason'] = 'No change in final caller assembly; no speedup claimed'
+            return 'no_material_improvement'
+        return None
+
+    def promote(self):
+        status = self.measure()
+        if status == 'candidate_for_confirmation':
+            status = self.measure(confirmation=True)
+            if status == 'candidate_for_confirmation' and getattr(self, 'gate', None):
+                status = self.measure_official()
+        return 'confirmed_for_review' if status == 'candidate_for_confirmation' else status
+
+    @contextmanager
+    def owned_worker(self):
+        with worker_lock(self.home / 'worker.lock'):
+            try:
+                yield
+            finally:
+                # Only restore exact files owned by this dedicated worker.
+                # Retained candidate binaries and patches remain reviewable.
+                for name, content in self.originals.items():
+                    (self.source / name).write_bytes(content)
+                self.report['source_restored'] = bool(self.originals)
+
+    def conclude(self, body):
         try:
-            with worker_lock(self.home / 'worker.lock'):
-                try:
-                    with runner.host_access(exclusive=False):
-                        self.prepare()
-                        self.fixtures('baseline', self.home / 'baseline-ispc')
-                        self.build_candidate()
-                        shutil.copy2(self.build / 'CMakeCache.txt', self.out / 'CMakeCache.txt')
-                        self.report['caller_assembly_sha256'] = {
-                            label: runner.sha256(self.out / f'{label}-contexts/contexts.s')
-                            for label in ('baseline', 'candidate')}
-                        duplicates = self.check_prior_emissions()
-                    if duplicates:
-                        self.report.update(status='duplicate_emission', duplicates=duplicates)
-                    elif len(set(self.report['caller_assembly_sha256'].values())) == 1:
-                        self.report['status'] = 'no_material_improvement'
-                        self.report['reason'] = 'No change in final caller assembly; no speedup claimed'
-                    else:
-                        status = self.measure()
-                        if status == 'candidate_for_confirmation':
-                            status = self.measure(confirmation=True)
-                            if status == 'candidate_for_confirmation' and gate:
-                                status = self.measure_official()
-                        self.report['status'] = ('confirmed_for_review' if status == 'candidate_for_confirmation' else status)
-                finally:
-                    # Only restore exact files owned by this dedicated worker.
-                    # Retained candidate binaries and patches remain reviewable.
-                    for name, content in self.originals.items():
-                        (self.source / name).write_bytes(content)
-                    self.report['source_restored'] = bool(self.originals)
+            body()
         except Exception as error:
             self.report['status'] = 'failed'
             self.report['error'] = str(error)
@@ -611,23 +706,187 @@ class Evaluation:
             self.save()
         return self.report
 
+    def skip_gate(self):
+        gate = getattr(self, 'gate', None)
+        if gate:
+            self.report[gate[0]] = dict(status='skipped', reason='requires a qualifying T1 confirmation')
+
+    def evaluate(self):
+        self.skip_gate()
+
+        def body():
+            with self.owned_worker():
+                with runner.host_access(exclusive=False):
+                    self.prepare()
+                    self.fixtures('baseline', self.home / 'baseline-ispc')
+                    self.build_candidate()
+                    shutil.copy2(self.build / 'CMakeCache.txt', self.out / 'CMakeCache.txt')
+                    verdict = self.emission_verdict()
+                self.report['status'] = verdict or self.promote()
+        return self.conclude(body)
+
+    def retain(self):
+        names = ['candidate.patch', 'candidate-ispc', *(
+            path.relative_to(self.out).as_posix() for directory in RETAINED_DIRECTORIES
+            for path in sorted((self.out / directory).rglob('*')) if path.is_file())]
+        self.report['retained_artifacts'] = {name: runner.sha256(self.out / name) for name in names}
+        self.save()
+
+    def screen(self):
+        """Build, dedupe emission, run the independent oracle, then the bounded screen timing."""
+        self.report['phase'] = 'screen'
+
+        def body():
+            if not getattr(self, 'packet', None) or self.policy.get('protocol') != 'paired':
+                raise ValueError('the screen stage requires a fixture packet and paired T1')
+            with self.owned_worker():
+                with runner.host_access(exclusive=False):
+                    self.prepare()
+                    self.fixtures('baseline', self.home / 'baseline-ispc', compile_only=True)
+                    self.compile_candidate()
+                    self.fixtures('candidate', self.out / 'candidate-ispc', compile_only=True)
+                    self.compile_inherited()
+                    self.check_harness_sources()
+                    shutil.copy2(self.build / 'CMakeCache.txt', self.out / 'CMakeCache.txt')
+                    self.retain()
+                    # Nothing executes a candidate binary before emission is known to be new.
+                    verdict = self.emission_verdict()
+                    if verdict is None:
+                        self.run_fixture('baseline')
+                        try:
+                            self.run_fixture('candidate')
+                        except subprocess.SubprocessError as error:
+                            self.report['error'] = f"candidate rejected at {self.report['steps'][-1]}: {error}"
+                            verdict = 'failed'
+                self.report['status'] = verdict or self.screen_timing()
+        return self.conclude(body)
+
+    def screen_timing(self):
+        profile = self.policy.get('screen')
+        if profile is None:
+            self.report['screen'] = dict(status='deferred', reason='policy has no frozen screen profile')
+            self.report['reason'] = 'No screen profile; confirmation decides'
+            return 'screen_uncertain'
+        self.measure(screen=profile)
+        disposition = screen_disposition(self.report['screen'], self.policy['min_gain'])
+        if disposition == 'screen_uncertain':
+            self.report['reason'] = f"Screen was inconclusive ({self.report['screen']['status']}); confirmation decides"
+        elif disposition == 'no_material_improvement':
+            self.report['reason'] = 'Every eligible screen CI excludes the minimum gain'
+        return disposition
+
+    def verify_screen(self, screen_report):
+        raw = screen_report.read_bytes()
+        screened = json.loads(raw)
+        self.report['screened'] = dict(report=str(screen_report), sha256=hashlib.sha256(raw).hexdigest(),
+                                       status=screened.get('status'))
+        if screened.get('phase') != 'screen' or screened.get('finished') is not True:
+            raise ValueError('confirmation requires a finished screen report')
+        if screened['status'] not in SCREEN_PROCEEDS:
+            raise ValueError(f"screen status {screened['status']} cannot proceed to confirmation")
+        for key in FROZEN_FIELDS:
+            if screened.get(key) != json.loads(json.dumps(self.report.get(key))):
+                raise ValueError(f'screen report {key} differs from this confirmation')
+        self.fixture_root = screen_report.parent
+        return screened
+
+    def verify_retained(self, screened):
+        manifest = screened.get('retained_artifacts', {})
+        missing = sorted(REQUIRED_ARTIFACTS - manifest.keys())
+        if missing:
+            raise ValueError('screen retained no ' + ', '.join(missing))
+        for name, digest in manifest.items():
+            path = self.artifact(name)
+            if path.is_symlink() or not path.is_file() or runner.sha256(path) != digest:
+                raise ValueError(f'retained screen artifact changed or missing: {name}')
+        if runner.sha256(self.home / 'baseline-ispc') != screened['baseline']['ispc_sha256']:
+            raise ValueError('cached baseline compiler changed since the screen')
+        fixture = json.loads(self.artifact('baseline-validation/fixture.json').read_text())
+        if runner.sha256(self.build / LIBRARY) != fixture['library_sha256']:
+            raise ValueError('benchmark library changed since the screen')
+
+    def confirm(self, screen_report):
+        """Full paired discovery, confirmation and gate on binaries retained by a passing screen."""
+        self.report['phase'] = 'confirmation'
+        self.skip_gate()
+
+        def body():
+            screened = self.verify_screen(Path(screen_report).resolve())
+            with self.owned_worker():
+                with runner.host_access(exclusive=False):
+                    self.check_worker()
+                    self.verify_retained(screened)
+                self.report.update({key: screened[key] for key in (
+                    'baseline', 'caller_assembly_sha256', 'emission_sha256') if key in screened})
+                self.report['status'] = self.promote()
+                if self.report['status'] == 'confirmed_for_review':
+                    self.report['finalist_validation'] = dict(
+                        status='pending', reason='full lit and functional suites run only for finalists')
+        return self.conclude(body)
+
+
+def finished_report(out, phase, policy, request):
+    """A finished report of this phase for the same frozen inputs, or None when out is new."""
+    path = Path(out) / 'evaluation.json'
+    if not path.is_file():
+        return None
+    report = json.loads(path.read_text())
+    if (report.get('phase') != phase or report.get('finished') is not True
+            or report.get('policy') != policy or report.get('request') != request):
+        raise ValueError(f'{out} holds an unfinished or different evaluation; use a new output')
+    return report
+
+
+def evaluate_screen(policy, request, worker, out, *, prior_evaluations=()):
+    """Screen stage; returns the persisted report. A finished screen is returned without new effects."""
+    existing = finished_report(out, 'screen', policy, request)
+    if existing:
+        return existing
+    evaluation = Evaluation(policy, request, worker, Path(out))
+    evaluation.prior_evaluations = tuple(Path(path) for path in prior_evaluations)
+    return evaluation.screen()
+
+
+def confirm_screened(policy, request, worker, screen_report_path, out):
+    """Confirmation stage for a screen_pass or screen_uncertain report; returns the persisted report."""
+    screen_report_path = Path(screen_report_path).resolve()
+    existing = finished_report(out, 'confirmation', policy, request)
+    if existing:
+        if existing.get('screened', {}).get('report') != str(screen_report_path):
+            raise ValueError(f'{out} confirmed a different screen report')
+        return existing
+    return Evaluation(policy, request, worker, Path(out)).confirm(screen_report_path)
+
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('request', type=Path)
     parser.add_argument('--policy', required=True, type=Path)
     parser.add_argument('--worker', default='worker-1')
     parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--stage', choices=('full', 'screen', 'confirm'), default='full')
+    parser.add_argument('--screen-report', type=Path, help='finished screen evaluation.json (confirm stage)')
+    parser.add_argument('--prior', type=Path, action='append', default=[],
+                        help='earlier evaluation.json whose emission a screened candidate must not repeat')
     args = parser.parse_args()
+    if (args.stage == 'confirm') != (args.screen_report is not None):
+        parser.error('--screen-report is required with, and only with, --stage confirm')
+    if args.prior and args.stage != 'screen':
+        parser.error('--prior applies to --stage screen')
     try:
-        evaluation = Evaluation(json.loads(args.policy.read_text()), json.loads(args.request.read_text()),
-                                args.worker, args.output)
-        result = evaluation.evaluate()
+        policy, request = json.loads(args.policy.read_text()), json.loads(args.request.read_text())
+        if args.stage == 'screen':
+            result = evaluate_screen(policy, request, args.worker, args.output, prior_evaluations=args.prior)
+        elif args.stage == 'confirm':
+            result = confirm_screened(policy, request, args.worker, args.screen_report, args.output)
+        else:
+            result = Evaluation(policy, request, args.worker, args.output).evaluate()
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
         print(f'evaluation failed: {error}', file=sys.stderr)
         return 1
     print(result['status'])
-    return 0 if result['status'] in ('confirmed_for_review', 'no_material_improvement') else 2
+    passing = SCREEN_PROCEEDS if args.stage == 'screen' else ('confirmed_for_review', 'no_material_improvement')
+    return 0 if result['status'] in passing else 2
 
 
 if __name__ == '__main__':
