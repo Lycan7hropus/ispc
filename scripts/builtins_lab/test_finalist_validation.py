@@ -82,6 +82,23 @@ class FinalistTests(unittest.TestCase):
         self.assertEqual(report['confirmation']['sha256'], digest(confirmation))
         self.assert_restored(lab)
 
+    def test_suite_refuses_a_rebuilt_binary_that_differs_from_the_measured_binary(self):
+        lab = self.lab()
+        _, confirmation = lab.confirmed()
+        instance = lab.evaluation(lab.root / 'mismatch')
+        instance.__class__ = finalist.FinalistValidation
+        compile_candidate = evaluate.Evaluation.compile_candidate
+
+        def mismatch():
+            compile_candidate(instance)
+            (instance.out / 'candidate-ispc').write_bytes(b'different build')
+
+        instance.compile_candidate = mismatch
+        with self.assertRaisesRegex(ValueError, 'rebuilt compiler differs'):
+            lab.run(instance.validate, confirmation)
+        self.assertNotIn('candidate-lit', lab.events)
+        self.assert_restored(lab)
+
     def test_new_lit_failure_rejects_but_a_known_baseline_failure_does_not(self):
         lab = self.lab(lit=['popcnt-new.ispc'])
         _, confirmation = lab.confirmed()
@@ -196,6 +213,10 @@ class HoldoutTests(unittest.TestCase):
         _, confirmation = lab.confirmed()
         with self.fake_runner(True), self.assertRaisesRegex(ValueError, 'differs from packet target'):
             lab.validate(confirmation, 'wrong-target', holdout=other, host_runnable=True)
+        wrong_width = self.root / 'wrong-width'
+        popcnt_holdout.seal(wrong_width, 'avx2-i32x8', 32)
+        with self.fake_runner(True), self.assertRaisesRegex(ValueError, 'element type differs'):
+            lab.validate(confirmation, 'wrong-width', holdout=wrong_width, host_runnable=True)
         exposed = lab.source / 'sealed'
         popcnt_holdout.seal(exposed, 'avx2-i32x8', 64)
         with self.fake_runner(True), self.assertRaisesRegex(ValueError, 'exposed to candidates'):
