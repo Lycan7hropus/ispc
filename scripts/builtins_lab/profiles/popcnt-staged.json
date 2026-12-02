@@ -1,0 +1,13 @@
+{
+  "screen": {
+    "pairs": 20,
+    "cases": [
+      "chain_all",
+      "stream_all",
+      "official_even",
+      "stream_mask_random",
+      "control_int*"
+    ]
+  },
+  "holdout_adapter": "popcnt"
+}

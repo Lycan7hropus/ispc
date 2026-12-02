@@ -9,7 +9,7 @@ python3 scripts/builtins_lab/finalist_validation.py request.json --policy policy
 
 Screen and confirmation skip lit and the functional tests. This stage runs them
 once, for a confirmed_for_review report only, on the same worker checkout and
-cached baseline the screen used. The sealed POPCNT holdout (popcnt_holdout.py)
+cached baseline the screen used. The configured sealed holdout
 then runs on the exact candidate compiler that was measured.
 
 Statuses: validated_for_review (suites and holdout passed), holdout_pending
@@ -26,7 +26,7 @@ import subprocess
 import sys
 
 import evaluate
-import popcnt_holdout
+import holdout_adapters
 import run as runner
 
 VALIDATED, PENDING, REJECTED = 'validated_for_review', 'holdout_pending', 'finalist_rejected'
@@ -65,33 +65,30 @@ class FinalistValidation(evaluate.Evaluation):
             raise
         return None
 
-    def run_holdout(self, holdout, host_runnable):
+    def run_holdout(self, holdout, host_runnable, adapter):
         holdout = Path(holdout).resolve()
         candidate = self.artifact('candidate-ispc')
-        current = popcnt_holdout.state(holdout)
+        current = adapter.state(holdout)
         record = dict(directory=str(holdout), identity=current['identity'])
         self.report['holdout'] = record
-        if current['target'] != self.target:
-            raise ValueError(f"holdout target {current['target']} differs from packet target {self.target}")
-        if f"int{current['word_bits']}" != self.policy['type']:
-            raise ValueError('holdout element type differs from the measured case')
-        leaks = popcnt_holdout.exposure(holdout, readable_roots=(self.source, self.repo, self.fixture_root))
+        adapter.validate_scope(current, self.target, self.policy['type'])
+        leaks = adapter.exposure(holdout, readable_roots=(self.source, self.repo, self.fixture_root))
         if leaks:
             raise ValueError('holdout is exposed to candidates: ' + '; '.join(leaks))
-        stages = popcnt_holdout.availability(holdout, candidate, host_runnable)
+        stages = adapter.availability(holdout, candidate, host_runnable)
         record['stages'] = stages
         if not stages['final_validation']['available']:
             record['status'] = 'unavailable'
             return None
         # One ledger entry per measured candidate: patch plus the exact compiler binary.
         key = f"{self.report['patch_sha256']}:{runner.sha256(candidate)}"
-        result = popcnt_holdout.evaluate(holdout, key, popcnt_holdout.native_runner(candidate, self.llvm / 'clang++'))
+        result = adapter.evaluate(holdout, key, adapter.native_runner(candidate, self.llvm / 'clang++'))
         record.update(status='passed' if result['passed'] else 'failed', candidate=key)
         return bool(result['passed'])
 
-    def validate(self, confirmation, holdout=None, host_runnable=False):
+    def validate(self, confirmation, holdout=None, host_runnable=False, *, holdout_adapter=None):
         self.report['phase'] = PHASE
-        self.report['holdout_input'] = holdout_input(holdout, host_runnable)
+        self.report['holdout_input'] = holdout_input(holdout, host_runnable, holdout_adapter)
 
         def body():
             confirmed = self.verify_confirmation(Path(confirmation).resolve())
@@ -113,7 +110,7 @@ class FinalistValidation(evaluate.Evaluation):
                     reason = self.suites()
                     passed = None
                     if reason is None and holdout is not None:
-                        passed = self.run_holdout(holdout, host_runnable)
+                        passed = self.run_holdout(holdout, host_runnable, holdout_adapters.get(holdout_adapter or 'popcnt'))
                         if passed is False:
                             reason = 'sealed holdout failed'
             if reason:
@@ -126,12 +123,20 @@ class FinalistValidation(evaluate.Evaluation):
         return self.conclude(body)
 
 
-def holdout_input(holdout, host_runnable):
-    return dict(directory=str(Path(holdout).resolve()) if holdout is not None else None,
-                host_runnable=host_runnable)
+def holdout_input(holdout, host_runnable, holdout_adapter=None):
+    if holdout_adapter is not None:
+        if holdout is None:
+            raise ValueError('holdout adapter requires a sealed directory')
+        holdout_adapters.get(holdout_adapter)
+    inputs = dict(directory=str(Path(holdout).resolve()) if holdout is not None else None,
+                  host_runnable=host_runnable)
+    if holdout_adapter is not None:
+        inputs['adapter'] = holdout_adapter
+    return inputs
 
 
-def validate_finalist(policy, request, worker, confirmation, out, *, holdout=None, host_runnable=False):
+def validate_finalist(policy, request, worker, confirmation, out, *, holdout=None, host_runnable=False,
+                       holdout_adapter=None):
     """Finalist stage; returns the persisted report. A finished validation is returned without new effects."""
     confirmation = Path(confirmation).resolve()
     existing = evaluate.finished_report(out, PHASE, policy, request)
@@ -139,14 +144,15 @@ def validate_finalist(policy, request, worker, confirmation, out, *, holdout=Non
         recorded = existing.get('confirmation', {})
         if recorded.get('report') != str(confirmation) or recorded.get('sha256') != runner.sha256(confirmation):
             raise ValueError(f'{out} validated a different confirmation report')
-        if existing.get('holdout_input') != holdout_input(holdout, host_runnable):
+        if existing.get('holdout_input') != holdout_input(holdout, host_runnable, holdout_adapter):
             raise ValueError(f'{out} validated a different holdout configuration')
         if existing['status'] == VALIDATED:
-            current = popcnt_holdout.state(Path(holdout).resolve())
+            current = holdout_adapters.get(holdout_adapter or 'popcnt').state(Path(holdout).resolve())
             if not current['independent'] or current['identity'] != existing['holdout']['identity']:
                 raise ValueError('recorded holdout is no longer independent or has changed')
         return existing
-    return FinalistValidation(policy, request, worker, Path(out)).validate(confirmation, holdout, host_runnable)
+    return FinalistValidation(policy, request, worker, Path(out)).validate(
+        confirmation, holdout, host_runnable, holdout_adapter=holdout_adapter)
 
 
 def main():
@@ -156,13 +162,15 @@ def main():
     parser.add_argument('--worker', default='worker-1')
     parser.add_argument('--confirmation', required=True, type=Path, help='finished confirmation evaluation.json')
     parser.add_argument('--output', required=True, type=Path)
-    parser.add_argument('--holdout', type=Path, help='sealed popcnt_holdout.py directory')
+    parser.add_argument('--holdout', type=Path, help='sealed holdout directory')
+    parser.add_argument('--holdout-adapter', choices=holdout_adapters.ADAPTERS)
     parser.add_argument('--host-runnable', action='store_true', help='this host can execute the packet target')
     args = parser.parse_args()
     try:
         policy, request = json.loads(args.policy.read_text()), json.loads(args.request.read_text())
         result = validate_finalist(policy, request, args.worker, args.confirmation, args.output,
-                                   holdout=args.holdout, host_runnable=args.host_runnable)
+                                   holdout=args.holdout, host_runnable=args.host_runnable,
+                                   holdout_adapter=args.holdout_adapter)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
         print(f'finalist validation failed: {error}', file=sys.stderr)
         return 1

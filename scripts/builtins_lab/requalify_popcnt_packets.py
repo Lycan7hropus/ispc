@@ -103,6 +103,7 @@ def main():
     parser.add_argument('--cache', type=Path, required=True)
     parser.add_argument('--cells', nargs='*')
     args = parser.parse_args()
+    args.root, args.cache = args.root.resolve(), args.cache.resolve()
     plan = read(args.plan)
     args.root.mkdir(parents=True, exist_ok=True)
     out = args.root / 'requalified.json'

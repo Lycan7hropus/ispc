@@ -31,10 +31,11 @@ def promote(repo, baseline, row):
     digest = row['patch_sha256']
     if digest_file(patch) != digest:
         raise ValueError('confirmed candidate changed before promotion')
-    subject = 'Promote confirmed POPCNT candidate ' + digest[:16]
+    subject = 'Promote confirmed builtin candidate ' + digest[:16]
     head = git(repo, 'rev-parse', 'HEAD')
     if head != baseline:
-        if git(repo, 'rev-parse', 'HEAD^') == baseline and git(repo, 'log', '-1', '--format=%s') == subject:
+        if git(repo, 'rev-parse', 'HEAD^') == baseline and git(repo, 'log', '-1', '--format=%s') in {
+                subject, 'Promote confirmed POPCNT candidate ' + digest[:16]}:
             return head
         raise ValueError('promotion worktree advanced unexpectedly')
     if git(repo, 'status', '--porcelain'):
@@ -131,6 +132,8 @@ def run(plan_path):
         if state['plan_sha256'] != digest_file(plan_path):
             raise ValueError('family plan changed')
         fcntl.flock(host, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        argv = Path('/proc/self/cmdline').read_bytes().rstrip(b'\0').split(b'\0')
+        save(root / 'supervisor-launch.json', dict(pid=os.getpid(), argv=[os.fsdecode(arg) for arg in argv]))
         from_cycle = int(state.get('cycle', inherited.get('cycle', 1)))
         if not plan['jobs']:
             raise ValueError('family plan requires at least one prepared case')
@@ -188,7 +191,10 @@ def run(plan_path):
                                               proposal_protocol=state.get('proposal_protocol', 1))
                     outcome = dict(status=result['status'], campaign=str(directory / 'campaign' / 'campaign.json'),
                                    evidence=result.get('evidence'))
-                    if result['status'] in PROMOTABLE:
+                    finalist = seed.get('finalist') or {}
+                    can_promote = (result['status'] == 'validated_for_review' if finalist.get('holdout')
+                                   else result['status'] in PROMOTABLE)
+                    if can_promote:
                         head = promote(Path(policy['repo']), policy['baseline_revision'], result['rounds'][-1])
                         state['leaders'][cell] = head
                         outcome['promoted_revision'] = head

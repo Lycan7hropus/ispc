@@ -49,6 +49,7 @@ class FinalistConfig(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
 
     holdout: Path | None = None
+    holdout_adapter: str | None = None
     host_runnable: StrictBool = False
 
 
@@ -272,11 +273,18 @@ class PacketCampaign:
         return False
 
     def retained_binaries(self):
-        same_fixture = (
-            path for path in self.config.prior_evaluations
-            if json.loads(path.read_bytes()).get('fixture_packet', {}).get('sha256')
-            == self.policy['packet_sha256']
-        )
+        same_fixture = []
+        for path in self.config.prior_evaluations:
+            report = json.loads(path.read_bytes())
+            if report.get('fixture_packet', {}).get('sha256') != self.policy['packet_sha256']:
+                continue
+            screened = report.get('screened')
+            if screened:
+                screen_path = Path(screened['report'])
+                if not screen_path.is_file() or digest_file(screen_path) != screened['sha256']:
+                    continue
+                path = screen_path
+            same_fixture.append(path)
         built = (Path(row['screen']['report'] if 'screen' in row else row['report'])
                  for row in self.state['rounds'][:-1] if 'screen' in row or 'report' in row)
         return tuple(path for path in (*same_fixture, *built)
@@ -385,21 +393,27 @@ class PacketCampaign:
         if digest_file(confirmation) != self.row['report_sha256']:
             raise ValueError('retained confirmation report changed')
         settings = self.config.finalist
+        holdout = finalist_validation.holdout_input(settings.holdout, settings.host_runnable,
+                                                    settings.holdout_adapter)
+        identity = dict(holdout=holdout['directory'], host_runnable=settings.host_runnable)
+        options = dict(holdout=settings.holdout, host_runnable=settings.host_runnable)
+        if settings.holdout_adapter is not None:
+            identity['holdout_adapter'] = settings.holdout_adapter
+            options['holdout_adapter'] = settings.holdout_adapter
         outcome = self.run_effect('finalist', 'validate_finalist',
                                   self.stage_identity('finalist', confirmation=self.row['report_sha256'],
-                                                      holdout=str(settings.holdout) if settings.holdout else None,
-                                                      host_runnable=settings.host_runnable),
+                                                      **identity),
                                   lambda destination: finalist_validation.validate_finalist(
                                       self.policy, self.row['request'], self.config.worker, confirmation,
-                                      destination, holdout=settings.holdout,
-                                      host_runnable=settings.host_runnable))
+                                      destination, **options))
         if not outcome:
             return False
         report, result = outcome
         recorded = result.get('confirmation', {})
         if (result.get('phase') != finalist_validation.PHASE or result['status'] not in FINALIST_STATUSES
                 or recorded.get('report') != str(confirmation)
-                or recorded.get('sha256') != self.row['report_sha256']):
+                or recorded.get('sha256') != self.row['report_sha256']
+                or result.get('holdout_input') != holdout):
             raise ValueError('finalist report disagrees with the confirmed round')
         self.row['finalist'] = dict(report=str(report), report_sha256=digest_file(report), verdict=result['status'])
         self.row['verdict'] = result['status']
@@ -444,8 +458,11 @@ def run_campaign(config_path, output, *, research_only=False, research_import=No
         raise ValueError('research commands require a research configuration')
     if config.finalist and not config.staged:
         raise ValueError('finalist validation requires a staged campaign')
-    if config.finalist and config.finalist.holdout is not None:
-        config.finalist.holdout = (config_path.parent / config.finalist.holdout).resolve(strict=True)
+    if config.finalist:
+        if config.finalist.holdout is not None:
+            config.finalist.holdout = (config_path.parent / config.finalist.holdout).resolve(strict=True)
+        finalist_validation.holdout_input(config.finalist.holdout, config.finalist.host_runnable,
+                                          config.finalist.holdout_adapter)
     if config.staged and not all(hasattr(evaluate, name) for name in ('evaluate_screen', 'confirm_screened')):
         raise ValueError('staged campaigns require evaluate.evaluate_screen and evaluate.confirm_screened')
     policy_path = (config_path.parent / config.policy).resolve(strict=True)

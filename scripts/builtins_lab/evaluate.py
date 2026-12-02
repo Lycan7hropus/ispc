@@ -43,7 +43,7 @@ TOOLS = ('run.py', 'validate_shuffle.py', 'build_shuffle_bench.py', 'evaluate.py
 POLICY_KEYS = {'repo', 'baseline_revision', 'llvm', 'cache', 'type', 'cpu',
                'runs', 'repetitions', 'min_gain', 'max_regression', 'jobs', 'timeout',
                'packet', 'packet_sha256', 'protocol', 'pairs', 'layout_pad', 'benchmark_gate', 'aa_recovery_cpu',
-               'screen', *benchmark_gate.LEGACY_KEYS}
+               'screen', 'control_cases', *benchmark_gate.LEGACY_KEYS}
 LIBRARY = 'benchmarks/vendor/google/benchmark/src/libbenchmark.a'
 # Screen dispositions that may proceed to confirm_screened; every other screen status is final.
 SCREEN_PROCEEDS = ('screen_pass', 'screen_uncertain')
@@ -141,6 +141,10 @@ def validate_policy(policy):
         pad = policy.get('layout_pad')
         if type(pad) is not int or not 1 <= pad <= 4096 or pad % 64 == 0:
             raise ValueError('layout_pad must be 1..4096 bytes and not a multiple of 64')
+    if 'control_cases' in policy:
+        if policy.get('protocol') != 'paired':
+            raise ValueError('control_cases requires paired T1')
+        fixture_packet.names(policy['control_cases'], 'control_cases')
     if 'screen' in policy:
         profile = policy['screen']
         if policy.get('protocol') != 'paired':
@@ -250,10 +254,11 @@ class Evaluation:
         self.gate = benchmark_gate.selected(policy)
         if self.packet:
             benchmark_gate.validate_packet(self.gate, self.packet['manifest'], policy)
+        if 'control_cases' in policy and not set(policy['control_cases']) <= set(self.cases(confirmation=True)):
+            raise ValueError('control_cases must be packet cases')
         if 'screen' in policy:
             labels = set(policy['screen']['cases'])
-            if (not labels <= set(self.packet['manifest']['cases'])
-                    or all(label.startswith('control_') for label in labels)):
+            if not labels <= set(self.packet['manifest']['cases']) or labels <= set(self.control_cases(labels)):
                 raise ValueError('screen cases must be packet cases including a non-control label')
         self.patch = self.out / 'candidate.patch'
         shutil.copyfile(request['patch'], self.patch)
@@ -402,6 +407,11 @@ class Evaluation:
             return sorted(self.packet['manifest']['cases' if confirmation else 'discovery_cases'])
         return expected_cases(confirmation)
 
+    def control_cases(self, cases):
+        if 'control_cases' in self.policy:
+            return sorted(set(cases) & set(self.policy['control_cases']))
+        return [case for case in cases if case.startswith('control_')]
+
     def artifact(self, name):
         """Compiled fixtures live in this attempt, or in the screen a confirmation continues."""
         return getattr(self, 'fixture_root', self.out) / name
@@ -527,7 +537,7 @@ class Evaluation:
         if paired_protocol:
             for key in ('runs', 'repetitions'):
                 job.pop(key)
-            controls = [case for case in cases if case.startswith('control_')]
+            controls = self.control_cases(cases)
             regression_only = benchmark_gate.regression_only_cases(self.policy, controls)
             if regression_only:
                 job['regression_only_cases'] = regression_only

@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -53,7 +54,7 @@ class FinalistLab(Lab):
     def validate(self, confirmation, name='finalist', **options):
         instance = self.evaluation(self.root / name)
         instance.__class__ = finalist.FinalistValidation
-        return self.run(instance.validate, confirmation, options.get('holdout'), options.get('host_runnable', False))
+        return self.run(lambda: instance.validate(confirmation, **options))
 
 
 class FinalistTests(unittest.TestCase):
@@ -183,6 +184,26 @@ class HoldoutTests(unittest.TestCase):
         self.assertEqual((report['status'], again['status']), (finalist.VALIDATED, finalist.VALIDATED))
         self.assertEqual(self.runs, [str(screen.parent / 'candidate-ispc')])
         self.assertTrue(popcnt_holdout.state(self.holdout)['independent'])
+
+    def test_a_configured_adapter_defines_its_own_type_validation_and_verdict(self):
+        lab = FinalistLab(self.root / 'lab')
+        screen, confirmation = lab.confirmed()
+        adapter = types.SimpleNamespace(
+            state=lambda _: dict(identity='independent-suite', independent=True),
+            validate_scope=mock.Mock(),
+            exposure=lambda *args, **kwargs: [],
+            availability=lambda *args: dict(final_validation=dict(available=True)),
+            native_runner=mock.Mock(return_value=object()),
+            evaluate=mock.Mock(return_value=dict(passed=True)),
+        )
+        with mock.patch.object(finalist.holdout_adapters, 'get', return_value=adapter) as select:
+            report = lab.validate(confirmation, holdout=self.holdout, host_runnable=True,
+                                  holdout_adapter='reduce_equal')
+        self.assertEqual(report['status'], finalist.VALIDATED)
+        self.assertEqual(report['holdout_input']['adapter'], 'reduce_equal')
+        select.assert_called_with('reduce_equal')
+        adapter.validate_scope.assert_called_once_with(adapter.state(self.holdout), 'avx2-i32x8', 'int64')
+        self.assertEqual(adapter.native_runner.call_args.args[0], screen.parent / 'candidate-ispc')
 
     def test_holdout_failure_rejects_and_contaminates(self):
         lab = FinalistLab(self.root / 'lab')

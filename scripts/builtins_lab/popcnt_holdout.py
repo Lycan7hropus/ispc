@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import random
 import secrets
+import tempfile
 
 from strengthen_popcnt_oracle import (Check, CANARY, MUTANTS, lane_width, mutation_summary,
                                       native_mutation_check, native_run)
@@ -349,6 +350,30 @@ def native_self_test(directory, ispc, cxx, output):
     manifest, sources, _ = load(directory)
     return native_mutation_check(sources['holdout.ispc'].decode(), sources['holdout.cpp'].decode(), HEADER,
                                  output, ispc, cxx, manifest['target'])
+
+
+def word_bits_for(element_type):
+    if element_type not in {'int32', 'int64'}:
+        raise HoldoutError(f'unsupported POPCNT holdout type: {element_type}')
+    return int(element_type[3:])
+
+
+def validate_scope(current, target, element_type):
+    if current['target'] != target:
+        raise ValueError(f"holdout target {current['target']} differs from packet target {target}")
+    if current['word_bits'] != word_bits_for(element_type):
+        raise ValueError('holdout element type differs from the measured case')
+
+
+def prepare(directory, target, element_type, ispc, cxx):
+    if not directory.exists():
+        seal(directory, target, word_bits_for(element_type))
+    current = state(directory)
+    validate_scope(current, target, element_type)
+    if not current['independent']:
+        raise HoldoutError(f'holdout is no longer independent: {directory}')
+    output = Path(tempfile.mkdtemp(prefix=directory.name + '-selftest-', dir=directory.parent))
+    return native_self_test(directory, ispc, cxx, output)
 
 
 def exposure(directory, contexts=(), readable_roots=()):
