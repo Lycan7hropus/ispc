@@ -257,3 +257,45 @@ steps.
 - [x] Wspólny runner pobiera test poprawności z pakietu, a profil migracji określa przypadki pomiarowe i opcjonalnego dostawcę walidacji końcowej. Sprawdzono migrację prawdziwego pakietu reduce_equal z pełnymi etykietami i jawnym przypadkiem kontrolnym. Adaptera walidacji końcowej dla reduce_equal jeszcze nie ma. POPCNT ma osobny profil i adapter. [Konfiguracja POPCNT](/home/zwo7a/projects/ispc-harness-parallel-001/integration-final/scripts/builtins_lab/profiles/popcnt-staged.json)
 - [x] W konfiguracji POPCNT zweryfikowano 40 pakietów, 40 niezależnych zestawów walidacji z zaliczonym natywnym testem i zachowanie 10 liderów oraz 38 zakończonych prób w historii nowej kolejki. Pełny stan źródłowy został w zatrzymanej starej kolejce. Próba 07 dla AVX-512 SKX x16 int64 przerwała się na generowaniu propozycji, przed oceną. [Dowód migracji](/home/zwo7a/ispc-campaigns/popcnt-family-staged-001/restage.json)
 - [x] Lokalny commit e0c01e94. Przeszło 50 testów modułów i 58 testów harnessu. Dwa testy harnessu pominięto. Nowy kontroler wystartował z zadaniem AVX-512 SKX x32 int32. Sprawdzono zgodność uruchomionego procesu z zapisanym poleceniem i zajętą blokadę hosta. [Stan kolejki POPCNT](/home/zwo7a/ispc-campaigns/popcnt-family-staged-001/supervisor.json)
+
+## Grupowa selekcja kandydatów
+
+`evaluate_batch.py` uruchamia w LangGraph krótki pomiar wszystkich propozycji
+przed wyborem prób do potwierdzenia. Jeden plik polityki przypina bazę, pakiet
+i scenariusze dla całej grupy. Kompilację, deduplikację, wzorzec poprawności,
+pomiary i blokadę hosta obsługują dotychczasowe etapy ewaluatora.
+
+Pierwszy przebieg może zatrzymać się po zapisaniu `screens.json`.
+
+```sh
+python scripts/builtins_lab/evaluate_batch.py request-1.json request-2.json request-3.json \
+  --policy policy.json --output /abs/batch --worker batch-1 \
+  --limit 2 --audit-slots 1 --screen-only
+```
+
+Powtórz to samo polecenie bez `--screen-only`, aby uruchomić potwierdzenie.
+Opcjonalny `--review review.json` przyjmuje listę identyfikatorów w polu
+`priority` oraz SHA-256 pliku `screens.json` w polu `screens_sha256`.
+Raporty wskazane przez manifest zawierają wyniki scenariuszy i pliki
+zachowane przez ewaluator. Recenzja może zmienić kolejność tylko kandydatów
+dopuszczonych przez krótki pomiar.
+
+Bez recenzji warianty z `screen_pass` poprzedzają `screen_uncertain`.
+`--limit` obejmuje też próby audytowe. Przy nadmiarze kandydatów audyt
+wybiera powtarzalną próbkę spoza głównej selekcji. Próby zakwalifikowane,
+lecz pominięte przez limit, trafiają do `deferred` w `selection.json`.
+Pomiar wariantów odrzuconych statystycznie wymaga osobnego trybu kontrolnego.
+
+Wznowienie wykorzystuje ukończone raporty i zapisaną selekcję. Niekompletny
+raport wymaga sprawdzenia przed ponownym pomiarem. Narzędzie zapisuje wynik
+potwierdzenia do przeglądu. Podłączenie tej komendy do kolejki, automatyczna
+recenzja i walidacja finalistów w trybie grupowym wymagają kolejnego etapu.
+Pilotaż grupowy powinien porównać obecną kolejkę z grupą bez recenzji oraz
+z grupą z recenzją przy tym samym budżecie hosta.
+
+Przeszło pięć testów grupy, 15 testów etapowego ewaluatora
+i 58 testów harnessu. Dwa testy harnessu pominięto. Sprawdzono
+kolejność etapów, wznowienie bez powtórki ukończonego pomiaru, limit wraz
+z audytem oraz odrzucenie zmienionej łatki, niekompletnego raportu i recenzji
+z obcym hashem. CLI odczytał rzeczywisty raport krótkiego pomiaru AVX2 x16
+z `harness-v2-pilot-003` bez ponownego pomiaru.
