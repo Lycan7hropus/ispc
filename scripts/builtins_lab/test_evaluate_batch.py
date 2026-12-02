@@ -79,6 +79,44 @@ class BatchTest(unittest.TestCase):
         self.assertEqual(self.invoke(), result)
         self.assertEqual(len(self.calls), 6)
 
+    def test_staged_batch_prepares_all_candidates_before_timing_and_reuses_receipts(self):
+        def prepare(policy, request, worker, out, *, prior_evaluations):
+            number = int(request['hypothesis'])
+            self.calls.append(('prepare', number, len(prior_evaluations)))
+            self.report(policy, request, out, 'screen_preparation', 'prepared')
+            (out / 'evaluation.json').replace(out / 'preparation.json')
+            binary = out / 'candidate-contexts/builtin-contexts'
+            binary.parent.mkdir()
+            binary.touch()
+            return json.loads((out / 'preparation.json').read_bytes())
+
+        def time_screen(policy, request, worker, out, *, aa_retries, timing_gate):
+            if (out / 'evaluation.json').exists():
+                return
+            with timing_gate():
+                self.calls.append(('time', int(request['hypothesis']), aa_retries))
+                preparation = json.loads((out / 'preparation.json').read_bytes())
+                save(out / 'evaluation.json', dict(preparation, phase='screen', status='screen_pass'))
+
+        from contextlib import contextmanager
+
+        gates = []
+
+        @contextmanager
+        def gate(phase, number):
+            gates.append((phase, number))
+            yield
+
+        with (patch('evaluate.prepare_screen', side_effect=prepare),
+              patch('evaluate.time_prepared_screen', side_effect=time_screen)):
+            self.invoke(prepare_all=True, prepare_only=True, aa_retries=1, measure_gate=gate)
+            options = dict(prepare_all=True, screen_only=True, aa_retries=1, measure_gate=gate)
+            screens = self.invoke(**options)
+            self.assertEqual(self.invoke(**options), screens)
+            self.assertEqual(self.calls, [('prepare', n, n - 1) for n in range(1, 5)]
+                             + [('time', n, 1) for n in range(1, 5)])
+            self.assertEqual(gates, [('prepare', n) for n in range(1, 5)] + [('screen', n) for n in range(1, 5)])
+
     def agent_response(self, response):
         def respond(database, run_id, action, job, context):
             self.assertEqual(len([call for call in self.calls if call[0] == 'screen']), 4)

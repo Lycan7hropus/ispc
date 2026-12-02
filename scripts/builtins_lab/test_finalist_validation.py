@@ -144,6 +144,22 @@ class FinalistTests(unittest.TestCase):
             self.assertNotIn('candidate-build', refused.events)
             self.assert_restored(refused)
 
+    def test_passed_audit_cannot_enter_production_finalist_stage(self):
+        lab = self.lab()
+        _, screen = lab.screened()
+        measured = json.loads(screen.read_bytes())
+        measured['status'] = 'screen_regression'
+        measured['screen']['aa_gate'] = {'passed': True}
+        screen.write_text(json.dumps(measured))
+        directory = lab.root / 'audit'
+        lab.run(lambda: lab.evaluation(directory).confirm(screen, audit_rejected=True))
+        confirmation = directory / 'evaluation.json'
+        with self.assertRaisesRegex(ValueError, 'finished confirmation report'):
+            lab.validate(confirmation, 'production')
+        with mock.patch.object(finalist.FinalistValidation, 'run_holdout', return_value=True):
+            result = lab.validate(confirmation, 'research', holdout=self.root / 'holdout', audit_rejected=True)
+        self.assertEqual((result['phase'], result['status']), (finalist.AUDIT_PHASE, finalist.AUDIT_VALIDATED))
+
     def test_finished_validation_is_returned_without_new_effects(self):
         lab = self.lab()
         _, confirmation = lab.confirmed()

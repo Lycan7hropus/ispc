@@ -31,17 +31,21 @@ import run as runner
 
 VALIDATED, PENDING, REJECTED = 'validated_for_review', 'holdout_pending', 'finalist_rejected'
 PHASE = 'finalist_validation'
+AUDIT_PHASE = 'audit_finalist_validation'
+AUDIT_VALIDATED = 'validated_for_audit'
 
 
 class FinalistValidation(evaluate.Evaluation):
-    def verify_confirmation(self, path):
+    def verify_confirmation(self, path, *, audit_rejected=False):
         raw = path.read_bytes()
         confirmed = json.loads(raw)
         self.report['confirmation'] = dict(report=str(path), sha256=hashlib.sha256(raw).hexdigest(),
                                            status=confirmed.get('status'))
-        if confirmed.get('phase') != 'confirmation' or confirmed.get('finished') is not True:
+        expected_phase = 'audit' if audit_rejected else 'confirmation'
+        expected_status = 'confirmed_for_audit' if audit_rejected else 'confirmed_for_review'
+        if confirmed.get('phase') != expected_phase or confirmed.get('finished') is not True:
             raise ValueError('finalist validation requires a finished confirmation report')
-        if confirmed['status'] != 'confirmed_for_review':
+        if confirmed['status'] != expected_status:
             raise ValueError(f"confirmation status {confirmed['status']} is not a finalist")
         for key in evaluate.FROZEN_FIELDS:
             if confirmed.get(key) != json.loads(json.dumps(self.report.get(key))):
@@ -86,13 +90,15 @@ class FinalistValidation(evaluate.Evaluation):
         record.update(status='passed' if result['passed'] else 'failed', candidate=key)
         return bool(result['passed'])
 
-    def validate(self, confirmation, holdout=None, host_runnable=False, *, holdout_adapter=None):
-        self.report['phase'] = PHASE
+    def validate(self, confirmation, holdout=None, host_runnable=False, *, holdout_adapter=None,
+                 audit_rejected=False):
+        self.report['phase'] = AUDIT_PHASE if audit_rejected else PHASE
         self.report['holdout_input'] = holdout_input(holdout, host_runnable, holdout_adapter)
 
         def body():
-            confirmed = self.verify_confirmation(Path(confirmation).resolve())
-            screened = self.verify_screen(Path(confirmed['screened']['report']).resolve())
+            confirmed = self.verify_confirmation(Path(confirmation).resolve(), audit_rejected=audit_rejected)
+            screened = self.verify_screen(Path(confirmed['screened']['report']).resolve(),
+                                          audit_rejected=audit_rejected)
             if self.report['screened']['sha256'] != confirmed['screened']['sha256']:
                 raise ValueError('screen report changed since confirmation')
             if not (self.home / 'baseline.json').exists():
@@ -116,7 +122,7 @@ class FinalistValidation(evaluate.Evaluation):
             if reason:
                 self.report.update(status=REJECTED, reason=reason)
             elif passed:
-                self.report['status'] = VALIDATED
+                self.report['status'] = AUDIT_VALIDATED if audit_rejected else VALIDATED
             else:
                 self.report.update(status=PENDING, reason='suites passed; sealed holdout not configured'
                                    if holdout is None else 'suites passed; sealed holdout cannot run here')
@@ -136,23 +142,23 @@ def holdout_input(holdout, host_runnable, holdout_adapter=None):
 
 
 def validate_finalist(policy, request, worker, confirmation, out, *, holdout=None, host_runnable=False,
-                       holdout_adapter=None):
+                       holdout_adapter=None, audit_rejected=False):
     """Finalist stage; returns the persisted report. A finished validation is returned without new effects."""
     confirmation = Path(confirmation).resolve()
-    existing = evaluate.finished_report(out, PHASE, policy, request)
+    existing = evaluate.finished_report(out, AUDIT_PHASE if audit_rejected else PHASE, policy, request)
     if existing:
         recorded = existing.get('confirmation', {})
         if recorded.get('report') != str(confirmation) or recorded.get('sha256') != runner.sha256(confirmation):
             raise ValueError(f'{out} validated a different confirmation report')
         if existing.get('holdout_input') != holdout_input(holdout, host_runnable, holdout_adapter):
             raise ValueError(f'{out} validated a different holdout configuration')
-        if existing['status'] == VALIDATED:
+        if existing['status'] in (VALIDATED, AUDIT_VALIDATED):
             current = holdout_adapters.get(holdout_adapter or 'popcnt').state(Path(holdout).resolve())
             if not current['independent'] or current['identity'] != existing['holdout']['identity']:
                 raise ValueError('recorded holdout is no longer independent or has changed')
         return existing
     return FinalistValidation(policy, request, worker, Path(out)).validate(
-        confirmation, holdout, host_runnable, holdout_adapter=holdout_adapter)
+        confirmation, holdout, host_runnable, holdout_adapter=holdout_adapter, audit_rejected=audit_rejected)
 
 
 def main():

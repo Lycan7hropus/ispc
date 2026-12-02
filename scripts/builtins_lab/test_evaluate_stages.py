@@ -139,26 +139,32 @@ class Lab:
         rows = [row(case, 'improvement' if status == 'candidate_for_confirmation' and 'chain' in case else
                     'regression' if status == 'regression' and 'chain' in case else 'inconclusive')
                 for case in job['expected_cases']]
-        result = dict(status=status, measurement_cpu=job['cpu'], cases=rows)
+        result = dict(status=status, measurement_cpu=job['cpu'], cases=rows,
+                      aa_gate={'passed': status != 'aa_gate_failed'})
         if thresholds is None:
             result['thresholds'] = {case: dict(gain=.03, regression=.02) for case in job['expected_cases']}
         return result
+
+    def layout(self, instance):
+        binary = instance.out / 'layout'
+        binary.write_bytes(b'layout control')
+        return binary
 
     def patched(self):
         cls = evaluate.Evaluation
         return [mock.patch.object(cls, 'stage', autospec=True, side_effect=self.stage),
                 mock.patch.object(cls, 'git', autospec=True, side_effect=self.git),
-                mock.patch.object(cls, 'layout_binary', return_value=self.root / 'layout'),
+                mock.patch.object(cls, 'layout_binary', autospec=True, side_effect=self.layout),
                 # The shared host lock is real on the benchmark host; these tests must not wait on it.
                 mock.patch.object(evaluate.runner, 'host_access', return_value=contextlib.nullcontext()),
                 mock.patch.object(evaluate.paired, 'experiment', side_effect=self.experiment)]
 
-    def run(self, method, *args):
+    def run(self, method, *args, **kwargs):
         patches = self.patched()
         for patch in patches:
             patch.start()
         try:
-            return method(*args)
+            return method(*args, **kwargs)
         finally:
             for patch in reversed(patches):
                 patch.stop()
@@ -258,6 +264,53 @@ class ScreenTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unfinished'):
             evaluate.evaluate_screen(policy(), lab.request, 'worker', unfinished)
 
+    def test_prepared_screen_reuses_checked_files_and_retries_only_noisy_aa(self):
+        lab = Lab(self.root, timing=['aa_gate_failed', 'candidate_for_confirmation'])
+        instance = lab.evaluation(self.root / 'prepared')
+        prepared = lab.run(instance.screen, prepare_only=True)
+        self.assertEqual(prepared['status'], 'prepared')
+        self.assertIn('candidate-oracle-run', lab.events)
+        self.assertNotIn('timing', lab.events)
+        self.assert_restored(lab)
+
+        args = policy(), lab.request, 'worker', instance.out
+        self.assertEqual(evaluate.prepare_screen(*args), prepared)
+        layout = instance.out / prepared['prepared_layout']
+        self.assertEqual(prepared['retained_artifacts'][prepared['prepared_layout']], digest(layout))
+        lab.events.clear()
+        gates = []
+
+        @contextlib.contextmanager
+        def timing_gate():
+            gates.append('timing')
+            yield
+
+        result = lab.run(instance.time_prepared_screen, prepared, [], 0)
+        self.assertEqual(result['status'], 'deferred_noisy_baseline')
+
+        def time_again():
+            with mock.patch.object(evaluate, 'Evaluation', return_value=instance):
+                return evaluate.time_prepared_screen(*args, aa_retries=1, timing_gate=timing_gate)
+
+        final = lab.run(time_again)
+        self.assertEqual(final['status'], 'screen_pass')
+        self.assertEqual([attempt['status'] for attempt in final['screen_attempts']],
+                         ['deferred_noisy_baseline', 'screen_pass'])
+        self.assertEqual(lab.events, ['timing', 'timing'])
+        self.assertEqual(gates, ['timing'])
+        self.assertEqual(len(set(pair['layout_baseline'] for pair in lab.jobs)), 1)
+        self.assertEqual(evaluate.time_prepared_screen(*args, aa_retries=1), final)
+        self.assertEqual(lab.events, ['timing', 'timing'])
+
+    def test_prepared_screen_refuses_mutated_layout_before_timing(self):
+        lab = Lab(self.root)
+        instance = lab.evaluation(self.root / 'prepared')
+        prepared = lab.run(instance.screen, prepare_only=True)
+        (instance.out / prepared['prepared_layout']).write_text('swapped layout')
+        with self.assertRaisesRegex(ValueError, 'retained screen artifact changed'):
+            lab.run(instance.time_prepared_screen, prepared, [], 0)
+        self.assertNotIn('timing', lab.events)
+
     def test_screen_profile_is_validated_with_the_policy(self):
         evaluate.validate_policy(policy())
         evaluate.validate_policy(policy(screen=None))
@@ -326,6 +379,27 @@ class ConfirmationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'patch_sha256'):
             self.confirm(passing, screen_report, 'confirm-changed')
         self.assertNotIn('timing', passing.events)
+
+    def test_rejected_screen_audit_cannot_enter_production_finalist_path(self):
+        lab = Lab(self.root, timing=['regression', 'candidate_for_confirmation', 'candidate_for_confirmation'])
+        _, screen = lab.screened('rejected')
+        instance = lab.evaluation(self.root / 'audit')
+        report = lab.run(instance.confirm, screen, audit_rejected=True)
+        self.assertEqual(report['phase'], 'audit')
+        self.assertEqual(report['status'], 'confirmed_for_audit')
+        self.assertNotIn('finalist_validation', report)
+        self.assertEqual(evaluate.confirm_screened(policy(), lab.request, 'worker', screen, instance.out,
+                                                   audit_rejected=True), report)
+        with self.assertRaisesRegex(ValueError, 'unfinished or different'):
+            evaluate.confirm_screened(policy(), lab.request, 'worker', screen, instance.out)
+
+    def test_audit_refuses_rejected_screen_without_a_timed_passing_aa(self):
+        lab = Lab(self.root, caller='same')
+        _, unchanged = lab.screened('unchanged')
+        instance = lab.evaluation(self.root / 'audit')
+        with self.assertRaisesRegex(ValueError, 'requires a measured rejected screen'):
+            lab.run(instance.confirm, unchanged, audit_rejected=True)
+        self.assertNotIn('timing', lab.events)
 
     def test_confirmation_regression_is_final(self):
         lab = Lab(self.root, timing=['candidate_for_confirmation', 'candidate_for_confirmation', 'regression'])

@@ -19,7 +19,7 @@ Neither stage runs the full compiler suite; that is finalist validation.
 """
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import fcntl
 import hashlib
 import json
@@ -47,6 +47,7 @@ POLICY_KEYS = {'repo', 'baseline_revision', 'llvm', 'cache', 'type', 'cpu',
 LIBRARY = 'benchmarks/vendor/google/benchmark/src/libbenchmark.a'
 # Screen dispositions that may proceed to confirm_screened; every other screen status is final.
 SCREEN_PROCEEDS = ('screen_pass', 'screen_uncertain')
+AUDIT_REJECTIONS = ('screen_regression', 'no_material_improvement')
 SCREEN_STATUS = {'candidate_for_confirmation': 'screen_pass', 'regression': 'screen_regression',
                  'aa_gate_failed': 'deferred_noisy_baseline'}
 # Report fields a confirmation must share with the screen it continues.
@@ -229,23 +230,31 @@ def worker_lock(path):
         yield
 
 
+def write_json(path, value):
+    draft = path.with_suffix('.json.tmp')
+    draft.write_text(json.dumps(value, indent=2) + chr(10))
+    draft.replace(path)
+
+
 class Evaluation:
-    def __init__(self, policy, request, worker, out):
+    def __init__(self, policy, request, worker, out, *, resume=False):
         self.out = out.resolve()
-        self.out.mkdir(parents=True, exist_ok=False)
         self.report = dict(status='failed', policy=policy, request=request, commands=[], steps=[])
-        self.save()
-        for name, value in (('policy.json', policy), ('request.json', request)):
-            (self.out / name).write_text(json.dumps(value, indent=2) + '\n')
+        if not resume:
+            self.out.mkdir(parents=True, exist_ok=False)
+            self.save()
+            for name, value in (('policy.json', policy), ('request.json', request)):
+                (self.out / name).write_text(json.dumps(value, indent=2) + '\n')
         try:
             with runner.host_access(exclusive=False):
-                self.initialize(policy, request, worker)
+                self.initialize(policy, request, worker, resume=resume)
         except Exception as error:
-            self.report['error'] = str(error)
-            self.save()
+            if not resume:
+                self.report['error'] = str(error)
+                self.save()
             raise
 
-    def initialize(self, policy, request, worker):
+    def initialize(self, policy, request, worker, *, resume=False):
         validate_policy(policy)
         validate_request(request)
         if not re.fullmatch('[a-zA-Z0-9_-]{1,40}', worker):
@@ -265,16 +274,27 @@ class Evaluation:
             if not labels <= set(self.packet['manifest']['cases']) or labels <= set(self.control_cases(labels)):
                 raise ValueError('screen cases must be packet cases including a non-control label')
         self.patch = self.out / 'candidate.patch'
-        shutil.copyfile(request['patch'], self.patch)
+        if resume:
+            if runner.sha256(self.patch) != runner.sha256(Path(request['patch'])):
+                raise ValueError('submitted patch differs from retained preparation')
+        else:
+            shutil.copyfile(request['patch'], self.patch)
         allowed = self.packet['manifest']['allowed_paths'] if self.packet else ALLOWED
         self.paths = changed_paths(self.repo, self.patch, allowed)
         self.tools = self.out / 'evaluator'
-        self.tools.mkdir()
+        if not resume:
+            self.tools.mkdir()
         for name in TOOLS:
-            shutil.copyfile(Path(__file__).parent / name, self.tools / name)
+            source = Path(__file__).parent / name
+            if resume:
+                if runner.sha256(source) != runner.sha256(self.tools / name):
+                    raise ValueError(f'evaluator source changed since preparation: {name}')
+            else:
+                shutil.copyfile(source, self.tools / name)
         frozen_names = list(TOOLS)
         if self.packet:
-            fixture_packet.freeze(self.packet, self.tools / 'packet')
+            if not resume:
+                fixture_packet.freeze(self.packet, self.tools / 'packet')
             frozen_names += ['packet/packet.json', *['packet/' + name for name in self.packet['content']]]
         toolchain = {name: runner.sha256(self.llvm / name)
                      for name in ('llvm-config', 'clang', 'clang++', 'llvm-as')}
@@ -312,8 +332,9 @@ class Evaluation:
         self.originals = {}
         if self.packet:
             self.report['fixture_packet'] = dict(sha256=self.packet['sha256'], manifest=self.packet['manifest'])
-        for name, value in (('policy.json', policy), ('request.json', request)):
-            (self.out / name).write_text(json.dumps(value, indent=2) + '\n')
+        if not resume:
+            for name, value in (('policy.json', policy), ('request.json', request)):
+                (self.out / name).write_text(json.dumps(value, indent=2) + '\n')
 
     def git(self, *args, cwd=None):
         return subprocess.check_output(['git', '-C', str(cwd or self.source), *args], text=True).strip()
@@ -353,9 +374,7 @@ class Evaluation:
 
     def save(self):
         self.report['build_environment'] = {'CPATH': '/usr/include/x86_64-linux-gnu'}
-        draft = self.out / 'evaluation.json.tmp'
-        draft.write_text(json.dumps(self.report, indent=2) + '\n')
-        draft.replace(self.out / 'evaluation.json')
+        write_json(self.out / 'evaluation.json', self.report)
 
     def check_worker(self):
         existing = json.loads((self.home / 'worker.json').read_text())
@@ -556,20 +575,38 @@ class Evaluation:
             if confirmation:
                 job['cpu'] = self.report['discovery']['measurement_cpu']
             else:
-                job['layout_baseline'] = str(self.layout_binary())
+                layout = self.report.get('prepared_layout') if screen else None
+                job['layout_baseline'] = str(self.artifact(layout) if layout else self.layout_binary())
                 if 'aa_recovery_cpu' in self.policy:
                     job['aa_recovery_cpu'] = self.policy['aa_recovery_cpu']
-        (self.out / f'{label}-job.json').write_text(json.dumps(job, indent=2) + '\n')
-        directory = self.out / label
-        directory.mkdir()
-        if paired_protocol:
-            result = paired.experiment(job, directory, self.report.get('frozen_thresholds') if confirmation else None)
-            if label == 'discovery' and 'thresholds' in result:
-                self.report['frozen_thresholds'] = result['thresholds']
+        job_path = self.out / f'{label}-job.json'
+        directory = getattr(self, 'screen_attempt_directory', self.out / label)
+        report_path = directory / 'report.json'
+        if screen and hasattr(self, 'screen_attempt_directory') and report_path.is_file():
+            result = json.loads(report_path.read_bytes())
+            binaries = {name: runner.sha256(Path(job[name]))
+                        for name in ('baseline', 'candidate', 'layout_baseline')}
+            if (result.get('job') != job or result.get('binaries') != binaries
+                    or json.loads(job_path.read_bytes()) != job or result.get('phase') != 'discovery'
+                    or result.get('protocol') != paired.PROTOCOL):
+                raise ValueError(f'completed paired screen disagrees with frozen input: {report_path}')
+            seconds = (report_path.stat().st_mtime_ns - job_path.stat().st_mtime_ns) / 1e9
+            if seconds < 0:
+                raise ValueError(f'completed paired screen predates its frozen job: {report_path}')
         else:
-            result = runner.experiment(job, directory)
-        self.report[label] = dict(status=result['status'], report=str(directory / 'report.json'),
-                                  seconds=round(time.monotonic() - started, 3))
+            timing_gate = getattr(self, 'screen_timing_gate', nullcontext) if screen else nullcontext
+            with timing_gate():
+                job_path.write_text(json.dumps(job, indent=2) + '\n')
+                directory.mkdir(parents=True)
+                if paired_protocol:
+                    thresholds = self.report.get('frozen_thresholds') if confirmation else None
+                    result = paired.experiment(job, directory, thresholds)
+                    if label == 'discovery' and 'thresholds' in result:
+                        self.report['frozen_thresholds'] = result['thresholds']
+                else:
+                    result = runner.experiment(job, directory)
+            seconds = time.monotonic() - started
+        self.report[label] = dict(status=result['status'], report=str(report_path), seconds=round(seconds, 3))
         if paired_protocol:
             self.report[label].update(measurement_cpu=result['measurement_cpu'],
                                       aa_gate=result.get('aa_gate'), aa_attempts=[
@@ -665,9 +702,9 @@ class Evaluation:
             raise ValueError('benchmark emitted no executable image')
         return runner.sha256(image)
 
-    def check_prior_emissions(self):
+    def check_prior_emissions(self, *, check_baseline=False):
         archives = getattr(self, 'prior_evaluations', ())
-        if not archives:
+        if not archives and not check_baseline:
             return None
         trials = [('baseline', self.benchmark_binary('baseline')),
                   ('candidate', self.benchmark_binary('candidate'))]
@@ -678,11 +715,11 @@ class Evaluation:
         other = {label for label, value in hashes.items() if label != 'candidate' and value == hashes['candidate']}
         return sorted(other) or None
 
-    def emission_verdict(self):
+    def emission_verdict(self, *, check_baseline=False):
         """duplicate_emission or no_material_improvement when timing cannot show anything new."""
         self.report['caller_assembly_sha256'] = {
             label: runner.sha256(self.out / f'{label}-contexts/contexts.s') for label in ('baseline', 'candidate')}
-        duplicates = self.check_prior_emissions()
+        duplicates = self.check_prior_emissions(check_baseline=check_baseline)
         if duplicates:
             self.report['duplicates'] = duplicates
             return 'duplicate_emission'
@@ -749,12 +786,14 @@ class Evaluation:
         names = ['candidate.patch', 'candidate-ispc', *(
             path.relative_to(self.out).as_posix() for directory in RETAINED_DIRECTORIES
             for path in sorted((self.out / directory).rglob('*')) if path.is_file())]
+        if 'prepared_layout' in self.report:
+            names.append(self.report['prepared_layout'])
         self.report['retained_artifacts'] = {name: runner.sha256(self.out / name) for name in names}
         self.save()
 
-    def screen(self):
-        """Build, dedupe emission, run the independent oracle, then the bounded screen timing."""
-        self.report['phase'] = 'screen'
+    def screen(self, *, prepare_only=False):
+        """Build and qualify a screen, optionally leaving timing for its own stage."""
+        self.report['phase'] = 'screen_preparation' if prepare_only else 'screen'
 
         def body():
             if not getattr(self, 'packet', None) or self.policy.get('protocol') != 'paired':
@@ -769,8 +808,8 @@ class Evaluation:
                     self.check_harness_sources()
                     shutil.copy2(self.build / 'CMakeCache.txt', self.out / 'CMakeCache.txt')
                     self.retain()
-                    # Nothing executes a candidate binary before emission is known to be new.
-                    verdict = self.emission_verdict()
+                    # No candidate binary is executed until emission is known to be new.
+                    verdict = self.emission_verdict(check_baseline=prepare_only)
                     if verdict is None:
                         self.run_fixture('baseline')
                         try:
@@ -778,7 +817,45 @@ class Evaluation:
                         except subprocess.SubprocessError as error:
                             self.report['error'] = f"candidate rejected at {self.report['steps'][-1]}: {error}"
                             verdict = 'failed'
-                self.report['status'] = verdict or self.screen_timing()
+                    if verdict is None and prepare_only:
+                        self.report['prepared_layout'] = self.layout_binary().relative_to(self.out).as_posix()
+                        self.retain()
+                self.report['status'] = verdict or ('prepared' if prepare_only else self.screen_timing())
+        return self.conclude(body)
+
+    def time_prepared_screen(self, prepared, attempts, aa_retries):
+        for key in FROZEN_FIELDS:
+            if prepared.get(key) != json.loads(json.dumps(self.report.get(key))):
+                raise ValueError(f'preparation report {key} differs from this screen')
+        self.report = dict(prepared, phase='screen', finished=False, screen_attempts=list(attempts))
+
+        def body():
+            if prepared['status'] != 'prepared':
+                return
+            with self.owned_worker():
+                with runner.host_access(exclusive=False):
+                    self.check_worker()
+                    self.verify_retained(prepared)
+                    if prepared.get('prepared_layout') not in prepared['retained_artifacts']:
+                        raise ValueError('preparation has no retained layout control')
+                attempt_root = self.out / 'screen-attempts'
+                for _ in range(len(attempts), aa_retries + 1):
+                    previous_directories = sorted(attempt_root.glob('attempt-*'))
+                    last = previous_directories[-1] if previous_directories else None
+                    last_report = last / 'report.json' if last is not None else None
+                    previous_reports = {attempt['measurement']['report'] for attempt in self.report['screen_attempts']}
+                    if (last_report is not None and last_report.is_file() and str(last_report) not in previous_reports
+                            and json.loads(last_report.read_bytes()).get('status') not in ('running', 'failed')):
+                        self.screen_attempt_directory = last
+                    else:
+                        self.screen_attempt_directory = attempt_root / f'attempt-{len(previous_directories) + 1:03d}'
+                    self.report.pop('reason', None)
+                    self.report['status'] = self.screen_timing()
+                    self.report['screen_attempts'].append(dict(status=self.report['status'],
+                                                               measurement=self.report['screen']))
+                    self.save()
+                    if self.report['status'] != 'deferred_noisy_baseline':
+                        break
         return self.conclude(body)
 
     def screen_timing(self):
@@ -795,14 +872,19 @@ class Evaluation:
             self.report['reason'] = 'Every eligible screen CI excludes the minimum gain'
         return disposition
 
-    def verify_screen(self, screen_report):
+    def verify_screen(self, screen_report, *, audit_rejected=False):
         raw = screen_report.read_bytes()
         screened = json.loads(raw)
         self.report['screened'] = dict(report=str(screen_report), sha256=hashlib.sha256(raw).hexdigest(),
                                        status=screened.get('status'))
         if screened.get('phase') != 'screen' or screened.get('finished') is not True:
             raise ValueError('confirmation requires a finished screen report')
-        if screened['status'] not in SCREEN_PROCEEDS:
+        if audit_rejected:
+            timing = screened.get('screen') or {}
+            if (screened['status'] not in AUDIT_REJECTIONS or not timing.get('cases')
+                    or (timing.get('aa_gate') or {}).get('passed') is not True):
+                raise ValueError('audit requires a measured rejected screen with passing A/A')
+        elif screened['status'] not in SCREEN_PROCEEDS:
             raise ValueError(f"screen status {screened['status']} cannot proceed to confirmation")
         for key in FROZEN_FIELDS:
             if screened.get(key) != json.loads(json.dumps(self.report.get(key))):
@@ -825,13 +907,13 @@ class Evaluation:
         if runner.sha256(self.build / LIBRARY) != fixture['library_sha256']:
             raise ValueError('benchmark library changed since the screen')
 
-    def confirm(self, screen_report):
-        """Full paired discovery, confirmation and gate on binaries retained by a passing screen."""
-        self.report['phase'] = 'confirmation'
+    def confirm(self, screen_report, *, audit_rejected=False):
+        """Full paired discovery and confirmation using retained screen binaries."""
+        self.report['phase'] = 'audit' if audit_rejected else 'confirmation'
         self.skip_gate()
 
         def body():
-            screened = self.verify_screen(Path(screen_report).resolve())
+            screened = self.verify_screen(Path(screen_report).resolve(), audit_rejected=audit_rejected)
             with self.owned_worker():
                 with runner.host_access(exclusive=False):
                     self.check_worker()
@@ -839,6 +921,8 @@ class Evaluation:
                 self.report.update({key: screened[key] for key in (
                     'baseline', 'caller_assembly_sha256', 'emission_sha256') if key in screened})
                 self.report['status'] = self.promote()
+                if self.report['status'] == 'confirmed_for_review' and audit_rejected:
+                    self.report['status'] = 'confirmed_for_audit'
                 if self.report['status'] == 'confirmed_for_review':
                     self.report['finalist_validation'] = dict(
                         status='pending', reason='full lit and functional suites run only for finalists')
@@ -867,17 +951,92 @@ def evaluate_screen(policy, request, worker, out, *, prior_evaluations=()):
     return evaluation.screen()
 
 
-def confirm_screened(policy, request, worker, screen_report_path, out):
-    """Confirmation stage for a screen_pass or screen_uncertain report; returns the persisted report."""
+def prepared_report(out, policy, request):
+    path = Path(out) / 'preparation.json'
+    if path.is_file():
+        prepared = json.loads(path.read_bytes())
+        if (prepared.get('phase') != 'screen_preparation' or prepared.get('finished') is not True
+                or prepared.get('policy') != policy or prepared.get('request') != request
+                or prepared.get('patch_sha256') != runner.sha256(Path(request['patch']))):
+            raise ValueError(f'{path} disagrees with the frozen screen preparation')
+        return prepared
+    return finished_report(out, 'screen_preparation', policy, request)
+
+
+def archive_interrupted(out, phase, policy, request):
+    """Keep the original receipts before restarting an unfinished stage at its original path."""
+    out = Path(out)
+    path = out / 'evaluation.json'
+    if not path.is_file():
+        return
+    report = json.loads(path.read_bytes())
+    if (report.get('finished') is True or report.get('phase') not in (phase, None)
+            or report.get('policy') != policy or report.get('request') != request
+            or report.get('status') not in ('failed', 'interrupted')):
+        return
+    attempts = sorted(out.parent.glob(f'{out.name}-interrupted-*'))
+    out.rename(out.with_name(f'{out.name}-interrupted-{len(attempts) + 1:03d}'))
+
+
+def prepare_screen(policy, request, worker, out, *, prior_evaluations=()):
+    """Build and qualify the candidate without performing any timed benchmark."""
+    out = Path(out)
+    if not (out / 'preparation.json').is_file():
+        archive_interrupted(out, 'screen_preparation', policy, request)
+    existing = prepared_report(out, policy, request)
+    if existing is None:
+        evaluation = Evaluation(policy, request, worker, out)
+        evaluation.prior_evaluations = tuple(Path(path) for path in prior_evaluations)
+        existing = evaluation.screen(prepare_only=True)
+    path = out / 'preparation.json'
+    if not path.exists():
+        write_json(path, existing)
+    return existing
+
+
+def time_prepared_screen(policy, request, worker, out, *, aa_retries=0, timing_gate=nullcontext):
+    """Time verified prepared fixtures, preserving completed attempts on resume."""
+    out = Path(out)
+    prepared = prepared_report(out, policy, request)
+    if prepared is None or not (out / 'preparation.json').is_file():
+        raise ValueError(f'{out} has no retained preparation')
+    path = out / 'evaluation.json'
+    previous = json.loads(path.read_bytes())
+    attempts = previous.get('screen_attempts', [])
+    if previous.get('phase') == 'screen':
+        if (previous.get('policy') != policy or previous.get('request') != request
+                or previous.get('patch_sha256') != prepared['patch_sha256']):
+            raise ValueError(f'{out} holds a different prepared screen')
+        if previous.get('finished') is True:
+            if previous.get('status') != 'deferred_noisy_baseline' or len(attempts) > aa_retries:
+                return previous
+        if attempts and (attempts[-1]['status'] != 'deferred_noisy_baseline' or len(attempts) > aa_retries):
+            # The last benchmark and its receipt were completed, even if the
+            # process ended before conclude() could mark the wrapper finished.
+            previous.update(status=attempts[-1]['status'], finished=True)
+            write_json(path, previous)
+            return previous
+    if prepared['status'] != 'prepared':
+        result = dict(prepared, phase='screen', screen_attempts=[])
+        write_json(path, result)
+        return result
+    evaluation = Evaluation(policy, request, worker, out, resume=True)
+    evaluation.screen_timing_gate = timing_gate
+    return evaluation.time_prepared_screen(prepared, attempts, aa_retries)
+
+
+def confirm_screened(policy, request, worker, screen_report_path, out, *, audit_rejected=False):
+    """Confirm an eligible result, or independently audit a measured rejection."""
     screen_report_path = Path(screen_report_path).resolve()
-    existing = finished_report(out, 'confirmation', policy, request)
+    phase = 'audit' if audit_rejected else 'confirmation'
+    existing = finished_report(out, phase, policy, request)
     if existing:
         screened = existing.get('screened', {})
         if (screened.get('report') != str(screen_report_path)
                 or screened.get('sha256') != runner.sha256(screen_report_path)):
             raise ValueError(f'{out} confirmed a different screen report')
         return existing
-    return Evaluation(policy, request, worker, Path(out)).confirm(screen_report_path)
+    return Evaluation(policy, request, worker, Path(out)).confirm(screen_report_path, audit_rejected=audit_rejected)
 
 
 def main():
