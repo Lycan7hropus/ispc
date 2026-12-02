@@ -328,3 +328,43 @@ bazy. W przypadku maski stałej górna granica przedziału 95% wyniosła
 +0,94%, poniżej progu regresji 3%. Wciąż potrzeba pilotażu kilku
 kandydatów w jednym przebiegu, by sprawdzić ranking i koszt recenzji.
 [Recenzja](/home/zwo7a/ispc-campaigns/batch-review-final-kdxuqzww/analysis.json) · [Potwierdzenie](/home/zwo7a/ispc-campaigns/harness-v2-pilot-003/campaign/round-01/confirmation/confirmation/report.json)
+
+### Pilotaż grupowy AVX-512 SKX x64 int32
+
+Odtworzono dwa różne warianty POPCNT na tej samej bazie i pakiecie.
+Recenzent otrzymał krótkie pomiary i przy limicie jednego potwierdzenia
+wybrał tego samego kandydata co domyślna kolejność. Analiza zajęła
+99 sekund i wskazała dodatkowe przypadki do pomiaru, między innymi
+`reduce_all` i `chain_even`. Wznowienie wykorzystało zapisane raporty i
+recenzję. Skrypt nie mógł wykonać nowych pomiarów.
+
+Z archiwalnych czasów wychodzi 28 min 25 s pomiarów przy jednym
+potwierdzeniu oraz 52 min 38 s przy dwóch, bez czasu budowania i
+walidacji. Oszczędność około 46% pochodzi z limitu. Recenzja nie
+zmieniła wyboru ani budżetu pomiarowego. Oba warianty odrzuciła
+późniejsza walidacja na teście `3615.ispc`, sprawdzającym postać
+generowanego LLVM IR. Pilotaż nie rozstrzyga, czy recenzent odzyskuje
+więcej poprawnych zwycięzców od samego runnera.
+[Wynik](/home/zwo7a/ispc-campaigns/batch-review-pilot-skx-x64-int32-001/result.json) · [Recenzja](/home/zwo7a/ispc-campaigns/batch-review-pilot-skx-x64-int32-001/reviewer/analysis.json)
+
+### Pilotaż grupowy AVX-512 SKX x64 int64
+
+Para z tą samą bazą i pakietem zawierała wariant odrzucony przez
+krótki pomiar oraz finalistę z zaliczonym niezależnym zestawem testów.
+Runner sam wybrał finalistę. Wymuszony priorytet dla odrzuconego
+wariantu został zablokowany przed potwierdzeniem.
+
+Pierwsza recenzja zwróciła opis zamiast identyfikatora zmierzonego
+scenariusza. Po ograniczeniu pól do nazw z raportów i pakietu druga
+recenzja została przyjęta po 103 s. Wybór nadal był taki sam.
+Wznowienie wykorzystało zapisane raporty i recenzję. Nie powtarzano
+benchmarków. Odtworzony koszt pomiarów to 28 min 2 s w obu trybach.
+
+Recenzent wskazał między innymi stream_even i chain_even. W pełnych
+pomiarach czas spadł odpowiednio o 34,0% i 30,3% względem bazy. Dla
+losowej maski pełny pomiar zawęził górną granicę przedziału 95% do
++2,89% przy progu regresji 3%. Wyniki nie uzasadniły warunkowej
+zmiany implementacji sugerowanej na wypadek regresji w chain_even.
+Tylko jeden wariant kwalifikował się do potwierdzenia, więc ten pilotaż
+nie mierzył jakości rankingu między zakwalifikowanymi.
+[Wynik](/home/zwo7a/ispc-campaigns/batch-review-pilot-skx-x64-int64-003/result.json) · [Recenzja](/home/zwo7a/ispc-campaigns/batch-review-pilot-skx-x64-int64-003/reviewer/analysis.json) · [Pierwsza odpowiedź](/home/zwo7a/ispc-campaigns/batch-review-pilot-skx-x64-int64-002/reviewer/analysis.json)

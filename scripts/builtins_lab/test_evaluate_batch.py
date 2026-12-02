@@ -84,6 +84,9 @@ class BatchTest(unittest.TestCase):
             self.assertEqual(len([call for call in self.calls if call[0] == 'screen']), 4)
             self.assertIn('"eligible": [1, 2, 3]', job.task.read_text())
             self.assertIn('"ci95": [0.8, 0.9]', job.task.read_text())
+            fields = json.loads(job.response_schema.read_bytes())['$defs']['Experiment']['properties']
+            self.assertEqual(fields['evidence_case']['enum'], ['stream'])
+            self.assertEqual(fields['test_case']['enum'], ['stream', 'tail'])
             artifact = self.root / 'response.json'
             save(artifact, response)
             return dict(status='received', artifact=str(artifact), artifact_sha256=run.sha256(artifact))

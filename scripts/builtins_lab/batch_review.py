@@ -131,10 +131,15 @@ def analyze(output, policy, screens, model):
         'Use priority to order a subset of eligible IDs. '
         'For a follow-up, give a concrete implementation change or repeat measurement, one observed '
         'evidence case, one test case from the fixture, its expected effect, and a falsifier. '
+        'Copy the exact case names into evidence_case and test_case. Put explanations in change. '
         'Skip hypotheses the excerpts cannot support. '
         'Return structured JSON only.\n\n' + body + '\n', encoding='utf-8')
     schema = output / 'review-schema.json'
-    save(schema, Review.model_json_schema())
+    review_schema = Review.model_json_schema()
+    properties = review_schema['$defs']['Experiment']['properties']
+    properties['evidence_case']['enum'] = sorted(set().union(*cases.values()))
+    properties['test_case']['enum'] = sorted(set().union(*test_cases.values()))
+    save(schema, review_schema)
     job = AgentJob(kind='agent', task=task, repo=Path(policy['repo']), output=output / 'review-dispatch',
                    timeout=120, model=model, response_schema=schema)
     result = deliver(output / 'review.sqlite', 'batch', 'batch_review', job, output)
