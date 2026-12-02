@@ -249,3 +249,11 @@ reconciliation before another delivery.
 This adapter establishes delivery or reports uncertainty. Proposal admission,
 target selection and automatic dispatch from OpenBot remain separate integration
 steps.
+
+
+## Uruchomienie kolejki etapowej 2026-12-02
+
+- [x] Pilotaż AVX2 x16 int32 przeszedł krótki pomiar, kontrolowane wznowienie, potwierdzenie, lit, testy funkcjonalne i niezależną walidację na identycznym binarium ISPC. Propozycję z archiwum dostarczono raz. [Wynik pilotażu](/home/zwo7a/ispc-campaigns/harness-v2-pilot-003/verification.json)
+- [x] Wspólny runner pobiera test poprawności z pakietu, a profil migracji określa przypadki pomiarowe i opcjonalnego dostawcę walidacji końcowej. Sprawdzono migrację prawdziwego pakietu reduce_equal z pełnymi etykietami i jawnym przypadkiem kontrolnym. Adaptera walidacji końcowej dla reduce_equal jeszcze nie ma. POPCNT ma osobny profil i adapter. [Konfiguracja POPCNT](/home/zwo7a/projects/ispc-harness-parallel-001/integration-final/scripts/builtins_lab/profiles/popcnt-staged.json)
+- [x] W konfiguracji POPCNT zweryfikowano 40 pakietów, 40 niezależnych zestawów walidacji z zaliczonym natywnym testem i zachowanie 10 liderów oraz 38 zakończonych prób w historii nowej kolejki. Pełny stan źródłowy został w zatrzymanej starej kolejce. Próba 07 dla AVX-512 SKX x16 int64 przerwała się na generowaniu propozycji, przed oceną. [Dowód migracji](/home/zwo7a/ispc-campaigns/popcnt-family-staged-001/restage.json)
+- [x] Lokalny commit e0c01e94. Przeszło 50 testów modułów i 58 testów harnessu. Dwa testy harnessu pominięto. Nowy kontroler wystartował z zadaniem AVX-512 SKX x32 int32. Sprawdzono zgodność uruchomionego procesu z zapisanym poleceniem i zajętą blokadę hosta. [Stan kolejki POPCNT](/home/zwo7a/ispc-campaigns/popcnt-family-staged-001/supervisor.json)
