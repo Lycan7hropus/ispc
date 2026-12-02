@@ -43,8 +43,14 @@ class AgentJob(BaseModel):
 
 Job = Annotated[QueueJob | AgentJob, Field(discriminator='kind')]
 JOB = TypeAdapter(Job)
-ACTION_JOB = {'research_brief': 'agent', 'deep_research': 'agent', 'select_next_cell': 'queue', 'request_review': 'agent', 'request_proposal': 'agent'}
-ARTIFACT = {'research_brief': 'brief.json', 'deep_research': 'findings.json', 'request_review': 'review.md', 'request_proposal': 'proposals.json'}
+ARTIFACT = {
+    'research_brief': 'brief.json',
+    'batch_review': 'review.json',
+    'deep_research': 'findings.json',
+    'request_review': 'review.md',
+    'request_proposal': 'proposals.json',
+}
+ACTION_JOB = {**dict.fromkeys(ARTIFACT, 'agent'), 'select_next_cell': 'queue'}
 
 
 def resolve_job(job: Job) -> Job:
@@ -128,7 +134,7 @@ def start(job: Job, action: Action, context: Path) -> dict:
     with (job.output / 'dispatch.lock').open('ab') as lease:
         fcntl.flock(lease, fcntl.LOCK_EX)
         files = (ARTIFACT[action], 'report.md') if action == 'deep_research' else (ARTIFACT[action],)
-        effort = {'research_brief': 'medium', 'deep_research': 'xhigh'}.get(action, 'low')
+        effort = {'research_brief': 'medium', 'batch_review': 'medium', 'deep_research': 'xhigh'}.get(action, 'low')
         dispatch_agy.dispatch(job.task, job.repo, job.output / 'agent', job.timeout, files,
                               effort=effort, model=job.model, evidence=job.output / 'evidence',
                               context_dirs=() if job.response_schema else (context,), json_schema=job.response_schema)

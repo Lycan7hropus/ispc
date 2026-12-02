@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import evaluate_batch
+from evaluate_queue import save
 import run
 
 
@@ -17,7 +18,7 @@ class BatchTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.output = self.root / 'out'
-        self.policy = {'packet_sha256': 'fixture-hash', 'screen': {'pairs': 20}}
+        self.policy = {'packet_sha256': 'fixture-hash', 'screen': {'pairs': 20}, 'repo': str(self.root)}
         self.requests = []
         self.calls = []
         self.statuses = ['screen_pass', 'screen_uncertain', 'screen_pass', 'deferred_noisy_baseline']
@@ -35,13 +36,16 @@ class BatchTest(unittest.TestCase):
         out.mkdir(parents=True)
         result = dict(phase=phase, policy=policy, request=request, status=status, finished=True,
                       patch_sha256=run.sha256(Path(request['patch'])),
-                      fixture_packet={'sha256': policy['packet_sha256']}, **other)
+                      fixture_packet={'sha256': policy['packet_sha256'],
+                                      'manifest': {'target': 'test-target', 'cases': ['stream', 'tail']}},
+                      **other)
         (out / 'evaluation.json').write_text(json.dumps(result))
 
     def screen(self, policy, request, worker, out, *, prior_evaluations):
         number = int(request['hypothesis'])
         self.calls.append(('screen', number, len(prior_evaluations)))
-        self.report(policy, request, out, 'screen', self.statuses[number - 1])
+        timing = {'cases': [{'name': 'stream', 'ci95': [0.8, 0.9]}]} if number != 4 else None
+        self.report(policy, request, out, 'screen', self.statuses[number - 1], screen=timing)
         binary = out / 'candidate-contexts/builtin-contexts'
         binary.parent.mkdir()
         binary.touch()
@@ -74,6 +78,53 @@ class BatchTest(unittest.TestCase):
         self.assertEqual(self.calls[-2:], [('confirm', 2), ('confirm', 1)])
         self.assertEqual(self.invoke(), result)
         self.assertEqual(len(self.calls), 6)
+
+    def agent_response(self, response):
+        def respond(database, run_id, action, job, context):
+            self.assertEqual(len([call for call in self.calls if call[0] == 'screen']), 4)
+            self.assertIn('"eligible": [1, 2, 3]', job.task.read_text())
+            self.assertIn('"ci95": [0.8, 0.9]', job.task.read_text())
+            artifact = self.root / 'response.json'
+            save(artifact, response)
+            return dict(status='received', artifact=str(artifact), artifact_sha256=run.sha256(artifact))
+        return patch('batch_review.deliver', side_effect=respond)
+
+    def test_auto_review_retains_followups_and_orders_confirmation_on_resume(self):
+        experiment = dict(candidate_id=2, evidence_case='stream', test_case='tail',
+                          change='Compare two independent accumulators', expected_effect='Shorter dependency',
+                          falsifier='No improvement in stream')
+        with self.agent_response(dict(priority=[2], findings=['Check candidate 2 stream'],
+                                      next_experiments=[experiment])) as agent:
+            result = self.invoke(screen_only=True, auto_review=True)
+            self.assertEqual(result['analysis']['review']['next_experiments'], [experiment])
+            self.assertFalse((self.output / 'selection.json').exists())
+            result = self.invoke()
+            self.assertEqual(result['selection']['confirm'], [2, 1])
+            self.assertEqual(self.invoke(auto_review=True)['selection'], result['selection'])
+            agent.assert_called_once()
+        self.assertEqual(self.calls[-2:], [('confirm', 2), ('confirm', 1)])
+
+    def test_auto_review_rejects_priority_for_unqualified_candidate(self):
+        with self.agent_response(dict(priority=[4], findings=[], next_experiments=[])):
+            result = self.invoke(auto_review=True)
+        self.assertEqual(result['analysis']['status'], 'invalid_review')
+        self.assertEqual(result['selection']['confirm'], [1, 3])
+
+    def test_auto_review_rejects_followup_without_observed_evidence(self):
+        experiment = dict(candidate_id=4, evidence_case='stream', test_case='stream',
+                          change='Simplify', expected_effect='Improve', falsifier='Still slow')
+        with self.agent_response(dict(priority=[2], findings=[], next_experiments=[experiment])):
+            result = self.invoke(auto_review=True)
+        self.assertEqual(result['analysis']['status'], 'invalid_review')
+        self.assertEqual(result['selection']['confirm'], [1, 3])
+
+    def test_unavailable_reviewer_uses_runner_order(self):
+        with patch('batch_review.deliver', return_value={'status': 'provider_quota'}) as agent:
+            result = self.invoke(auto_review=True)
+            self.assertEqual(result['analysis']['status'], 'review_unavailable')
+            self.assertEqual(result['selection']['confirm'], [1, 3])
+            self.assertEqual(self.invoke(auto_review=True), result)
+            agent.assert_called_once()
 
     def test_preserves_budget_when_auditing(self):
         result = self.invoke(audit_slots=1)

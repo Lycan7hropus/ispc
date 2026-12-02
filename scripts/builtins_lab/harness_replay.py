@@ -21,7 +21,7 @@ Verdict = Literal['confirmed_for_review', 'regression', 'control_moved', 'aa_gat
                   'no_material_improvement', 'duplicate_emission', 'inconclusive',
                   'screen_regression', 'deferred_noisy_baseline',
                   'validated_for_review', 'holdout_pending', 'finalist_rejected']
-Action = Literal['research_brief', 'deep_research', 'request_review', 'select_next_cell', 'request_proposal', 'defer_baseline']
+Action = Literal['batch_review', 'research_brief', 'deep_research', 'request_review', 'select_next_cell', 'request_proposal', 'defer_baseline']
 
 
 class ArchiveReport(BaseModel):

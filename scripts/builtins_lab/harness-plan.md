@@ -288,8 +288,8 @@ Pomiar wariantów odrzuconych statystycznie wymaga osobnego trybu kontrolnego.
 
 Wznowienie wykorzystuje ukończone raporty i zapisaną selekcję. Niekompletny
 raport wymaga sprawdzenia przed ponownym pomiarem. Narzędzie zapisuje wynik
-potwierdzenia do przeglądu. Podłączenie tej komendy do kolejki, automatyczna
-recenzja i walidacja finalistów w trybie grupowym wymagają kolejnego etapu.
+potwierdzenia do przeglądu. Podłączenie tej komendy do kolejki i walidacja
+finalistów w trybie grupowym wymagają kolejnego etapu.
 Pilotaż grupowy powinien porównać obecną kolejkę z grupą bez recenzji oraz
 z grupą z recenzją przy tym samym budżecie hosta.
 
@@ -299,3 +299,32 @@ kolejność etapów, wznowienie bez powtórki ukończonego pomiaru, limit wraz
 z audytem oraz odrzucenie zmienionej łatki, niekompletnego raportu i recenzji
 z obcym hashem. CLI odczytał rzeczywisty raport krótkiego pomiaru AVX2 x16
 z `harness-v2-pilot-003` bez ponownego pomiaru.
+
+### Analiza po krótkich pomiarach
+
+Dodaj `--auto-review` do komendy grupowej, aby po zapisaniu `screens.json`
+uruchomić recenzję przez istniejący adapter agy. Połączenie
+`--auto-review --screen-only` zatrzymuje przebieg po analizie. Wznowienie
+bez `--screen-only` wykorzystuje zapisane priorytety, nawet bez ponownego
+podawania `--auto-review`. Nadal dostępna jest jawna recenzja `--review`.
+
+Recenzent dostaje wyniki według scenariusza, przedziały ufności, stan
+kontroli stabilności, fragment łatki i różnicę w asemblerze. Plik
+`analysis.json` zapisuje wnioski, kolejność spośród zakwalifikowanych
+wariantów oraz eksperymenty na następną rundę. Każdy eksperyment wskazuje
+kandydata, zmierzony scenariusz, scenariusz z pakietu do sprawdzenia,
+proponowaną zmianę, spodziewany efekt i warunek obalenia hipotezy. Pomysły
+są propozycjami do sprawdzenia. Wybór do potwierdzenia nadal używa
+zamrożonych reguł i limitu. Brak lub błąd recenzji zostaje zapisany, a
+selekcja korzysta z domyślnej kolejności. Ukończona recenzja odtwarza
+się bez ponownego wywołania dostawcy.
+
+Recenzja agy przeszła na zachowanym krótkim pomiarze AVX2 x16 int32.
+Wznowienie zachowało wynik i potwierdzenie dostarczenia bez nowego pomiaru
+ani ponownej recenzji. Recenzent zgłosił brak pomiaru rzadkiej maski i
+niepewność przypadku z maską stałą. Archiwalny pełny test pozwolił
+niezależnie sprawdzić te uwagi. Czas rzadkiej maski spadł o 57,6% względem
+bazy. W przypadku maski stałej górna granica przedziału 95% wyniosła
++0,94%, poniżej progu regresji 3%. Wciąż potrzeba pilotażu kilku
+kandydatów w jednym przebiegu, by sprawdzić ranking i koszt recenzji.
+[Recenzja](/home/zwo7a/ispc-campaigns/batch-review-final-kdxuqzww/analysis.json) · [Potwierdzenie](/home/zwo7a/ispc-campaigns/harness-v2-pilot-003/campaign/round-01/confirmation/confirmation/report.json)

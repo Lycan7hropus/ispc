@@ -11,6 +11,7 @@ from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
+import batch_review
 import evaluate
 import run
 from evaluate_queue import pinned_request, save
@@ -19,6 +20,7 @@ from harness_campaign import CONFIRM_STATUSES, SCREEN_STATUSES
 
 class BatchState(TypedDict, total=False):
     screens: list[dict]
+    analysis: dict
     selection: dict
     confirmations: list[dict]
 
@@ -59,11 +61,16 @@ def select(screens, limit, audit_slots, preferred):
                 deferred=[candidate for candidate in remainder if candidate not in audit])
 
 
-def run_batch(policy, requests, worker, output, *, limit, audit_slots=0, screen_only=False, review=None):
+def run_batch(policy, requests, worker, output, *, limit, audit_slots=0, screen_only=False,
+              review=None, auto_review=False, reviewer_model=None):
     if not 1 <= limit <= len(requests) <= 32 or not 0 <= audit_slots < limit:
         raise ValueError('require 1 <= limit <= candidates <= 32 and 0 <= audit-slots < limit')
     if screen_only and review is not None:
         raise ValueError('supply the review when proceeding to selection')
+    if review is not None and auto_review:
+        raise ValueError('choose either a manual or an automatic review')
+    if reviewer_model is not None and not auto_review:
+        raise ValueError('reviewer model requires automatic review')
     evaluate.validate_policy(policy)
     if not policy.get('screen') or not policy.get('packet_sha256'):
         raise ValueError('batch requires a frozen screen profile and fixture packet')
@@ -94,10 +101,18 @@ def run_batch(policy, requests, worker, output, *, limit, audit_slots=0, screen_
         retain(output / 'screens.json', {'screens': screens})
         return {'screens': screens}
 
+    def analyze(state):
+        if (output / 'selection.json').exists() and not (output / 'analysis.json').exists():
+            return {}
+        return {'analysis': batch_review.analyze(output, policy, state['screens'], reviewer_model)}
+
     def choose(state):
         screens = state['screens']
         plan_path = output / 'selection.json'
         priority = json.loads(plan_path.read_bytes())['priority'] if plan_path.exists() else []
+        analysis_path = output / 'analysis.json'
+        if not plan_path.exists() and review is None and analysis_path.exists():
+            priority = batch_review.saved_priority(analysis_path, run.sha256(output / 'screens.json'))
         if review is not None:
             data = json.loads(review.read_bytes())
             if (set(data) != {'screens_sha256', 'priority'} or not isinstance(data['priority'], list)
@@ -129,12 +144,17 @@ def run_batch(policy, requests, worker, output, *, limit, audit_slots=0, screen_
     graph = StateGraph(BatchState)
     graph.add_node('screen', screen_batch)
     graph.add_edge(START, 'screen')
+    previous = 'screen'
+    if auto_review:
+        graph.add_node('analyze', analyze)
+        graph.add_edge(previous, 'analyze')
+        previous = 'analyze'
     if screen_only:
-        graph.add_edge('screen', END)
+        graph.add_edge(previous, END)
     else:
         graph.add_node('select', choose)
         graph.add_node('confirm', confirm_batch)
-        graph.add_edge('screen', 'select')
+        graph.add_edge(previous, 'select')
         graph.add_edge('select', 'confirm')
         graph.add_edge('confirm', END)
 
@@ -152,12 +172,15 @@ def main():
     parser.add_argument('--worker', required=True)
     parser.add_argument('--limit', type=int, required=True, help='maximum confirmations including audit')
     parser.add_argument('--audit-slots', type=int, default=0, help='sample eligible candidates outside the shortlist')
-    parser.add_argument('--screen-only', action='store_true', help='pause after writing screens.json')
+    parser.add_argument('--screen-only', action='store_true', help='pause before selection (after analysis if requested)')
     parser.add_argument('--review', type=Path, help='JSON with screens_sha256 and a partial priority list')
+    parser.add_argument('--auto-review', action='store_true', help='analyze the screened batch using agy')
+    parser.add_argument('--reviewer-model', help='optional model for automatic review')
     args = parser.parse_args()
     try:
         run_batch(json.loads(args.policy.read_bytes()), args.requests, args.worker, args.output, limit=args.limit,
-                  audit_slots=args.audit_slots, screen_only=args.screen_only, review=args.review)
+                  audit_slots=args.audit_slots, screen_only=args.screen_only, review=args.review,
+                  auto_review=args.auto_review, reviewer_model=args.reviewer_model)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
         print(f'batch failed: {error}', file=sys.stderr)
         return 1
