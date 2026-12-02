@@ -131,6 +131,20 @@ class PairedTests(unittest.TestCase):
         self.assertEqual(list(out.glob('ab-*')), [])
         self.assertEqual(list(out.glob('layout-*')), [])
 
+    def test_screen_scale_widens_only_the_aa_bounds(self):
+        base, cand = self.fake('scaled', dict(noise=0.035)), self.fake('cand', {})
+        strict, _ = self.run_job('strict', self.job(base, cand, self.fake('layout', {})))
+        self.assertEqual(strict['status'], 'aa_gate_failed')
+        widened, _ = self.run_job('widened', self.job(base, cand, self.fake('layout', {}), aa_bound_scale=2.0))
+        self.assertEqual(widened['aa_gate']['bounds'], [0.94, 1.06])
+        self.assertTrue(widened['aa_gate']['passed'])
+        self.assertIn('cases', widened)
+        for value in (0.5, 5, float('nan'), '2'):
+            with self.subTest(scale=value), self.assertRaisesRegex(ValueError, 'aa_bound_scale'):
+                paired.validate(self.job(base, cand, aa_bound_scale=value), None)
+        with self.assertRaisesRegex(ValueError, 'aa_bound_scale'):
+            paired.validate(self.job(base, cand, aa_bound_scale=2.0), {})
+
     def test_recovery_keeps_failed_evidence_and_gates_ab_on_alternate_cpu(self):
         base = self.fake('base', {})
         job = self.job(base, self.fake('candidate', {}), self.fake('layout', {}), aa_recovery_cpu=9)

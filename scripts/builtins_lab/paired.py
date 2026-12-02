@@ -11,7 +11,8 @@ percentile-bootstrap 95% CI (screen.trimmed_mean / screen.bootstrap_ci).
 
 Discovery (thresholds=None), all fixed before any timing:
   1. A/A gate: `pairs` pairs of baseline vs baseline. Every case's CI must lie inside
-     [1 - min_gain, 1 + max_regression]. An optional, predeclared aa_recovery_cpu
+     [1 - s * min_gain, 1 + s * max_regression], where s = aa_bound_scale (default 1; a
+     short screen uses sqrt(full pairs / screen pairs) because the CI widens with fewer pairs). An optional, predeclared aa_recovery_cpu
      gets one full retry after a failed gate. If both fail, there is no A/B.
   2. Layout control: `pairs` pairs of baseline vs layout_baseline (the same baseline
      objects relinked with padding in front of the ISPC object). Not a gate.
@@ -59,6 +60,11 @@ def validate(job, thresholds):
         if (thresholds is not None or type(recovery_cpu) is not int
                 or recovery_cpu == job['cpu'] or recovery_cpu not in os.sched_getaffinity(0)):
             raise ValueError('aa_recovery_cpu must be a different available CPU in discovery')
+    if 'aa_bound_scale' in job:
+        scale = job['aa_bound_scale']
+        if (thresholds is not None or type(scale) not in (int, float) or not math.isfinite(scale)
+                or not 1 <= scale <= 4):
+            raise ValueError('aa_bound_scale must be between 1 and 4 in discovery')
     if type(job.get('timeout')) is not int or job['timeout'] < 1:
         raise ValueError('timeout must be a positive integer')
     if job.get('metric', 'cpu_time') not in ('cpu_time', 'real_time'):
@@ -191,7 +197,8 @@ def experiment(job, out, thresholds=None):
                 data = run_arm(arm, job['baseline'], job['baseline'], measurement, out)
                 verify_binaries()
                 aa = {case: summarize(data[case]) for case in job['expected_cases']}
-                low, high = 1 - job['min_gain'], 1 + job['max_regression']
+                scale = job.get('aa_bound_scale', 1)
+                low, high = 1 - scale * job['min_gain'], 1 + scale * job['max_regression']
                 failed = [case for case, summary in aa.items()
                           if not (low <= summary['ci95'][0] and summary['ci95'][1] <= high)]
                 gate = dict(passed=not failed, failed_cases=failed, bounds=[low, high])

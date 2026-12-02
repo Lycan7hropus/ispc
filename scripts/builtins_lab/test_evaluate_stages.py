@@ -50,7 +50,7 @@ class Lab:
     def __init__(self, root, *, caller='changed', oracle_ok=True, timing=('candidate_for_confirmation',)):
         self.root, self.caller, self.oracle_ok = root, caller, oracle_ok
         self.timing = list(timing)
-        self.events, self.timed_binaries = [], []
+        self.events, self.timed_binaries, self.jobs = [], [], []
         self.home, self.source, self.build = root / 'worker', root / 'worker/source', root / 'worker/build'
         (self.source / 'builtins').mkdir(parents=True)
         (self.source / evaluate.ALLOWED[0]).write_bytes(b'baseline\n')
@@ -133,6 +133,7 @@ class Lab:
 
     def experiment(self, job, directory, thresholds=None):
         self.events.append('timing')
+        self.jobs.append(job)
         self.timed_binaries.append((job['baseline'], job['candidate']))
         status = self.timing.pop(0)
         rows = [row(case, 'improvement' if status == 'candidate_for_confirmation' and 'chain' in case else
@@ -213,6 +214,7 @@ class ScreenTests(unittest.TestCase):
         self.assertEqual(report['status'], 'screen_pass')
         self.assertLess(lab.events.index('candidate-oracle-run'), lab.events.index('timing'))
         self.assertEqual(lab.events.count('timing'), 1)
+        self.assertAlmostEqual(lab.jobs[0]['aa_bound_scale'], (40 / 20) ** 0.5)
         self.assertIn('baseline-fixture:compile-only', lab.events)
         self.assertIn('candidate-fixture:compile-only', lab.events)
         self.assertFalse({'candidate-lit', 'candidate-functional'} & set(lab.events))

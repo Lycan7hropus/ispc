@@ -533,6 +533,10 @@ class Evaluation:
                 job['regression_only_cases'] = regression_only
             job.update(pairs=screen['pairs'] if screen else self.policy['pairs'],
                        control_cases=[case for case in controls if case not in regression_only])
+            if screen:
+                # A CI narrows with sqrt(pairs): widen the A/A bounds so the short screen
+                # tests the same host stability as the full gate, not a stricter one.
+                job['aa_bound_scale'] = (self.policy['pairs'] / screen['pairs']) ** 0.5
             if confirmation:
                 job['cpu'] = self.report['discovery']['measurement_cpu']
             else:
