@@ -75,6 +75,39 @@ def wait_for_predecessor(root):
         os.close(fd)
 
 
+QUOTA_FALLBACK_SECONDS = 900
+
+
+def wait_for_quota(root, state, state_path, key, directory, result, deadline, *, clock=time.time, sleep=time.sleep):
+    """Set aside an attempt refused for provider quota and wait for the reset.
+
+    The refused attempt did no work, so it is retained beside the run and the
+    same attempt restarts from a fresh directory. Returns False when STOP or the
+    queue budget ends the wait; the queue state then says why.
+    """
+    evidence = Path(result['evidence'])
+    quota = read(evidence).get('quota', {}) if evidence.is_file() else {}
+    wait = quota.get('retry_after_seconds') or QUOTA_FALLBACK_SECONDS
+    pauses = state.setdefault('quota_pauses', [])
+    aside = directory.with_name(f'{directory.name}.quota-{len(pauses) + 1:02d}')
+    directory.rename(aside)
+    resume_after = clock() + wait + 60
+    pauses.append(dict(attempt=key, evidence=str(aside / evidence.relative_to(directory)),
+                       resume_after=resume_after))
+    state.update(status='provider_quota', current=key, resume_after=resume_after)
+    save(state_path, state)
+    emit_event(root, f"provider-quota-{len(pauses):02d}", dict(attempt=key, resume_after=resume_after))
+    while clock() < resume_after:
+        if (root / 'STOP').exists() or (deadline is not None and resume_after > deadline - 60):
+            state.update(status='stopped' if (root / 'STOP').exists() else 'budget', current=None)
+            save(state_path, state)
+            emit_event(root, 'terminal', dict(status=state['status'], state=str(state_path)))
+            return False
+        sleep(min(30, max(1, resume_after - clock())))
+    state.pop('resume_after', None)
+    return True
+
+
 def run(plan_path):
     plan = read(plan_path)
     root = plan_path.parent
@@ -146,6 +179,13 @@ def run(plan_path):
                 try:
                     result = run_campaign(config_path, directory / 'campaign',
                                           proposal_protocol=state.get('proposal_protocol', 1))
+                    while result['status'] == 'provider_quota':
+                        if not wait_for_quota(root, state, state_path, key, directory, result, deadline):
+                            return
+                        state.update(status='running', current=key)
+                        save(state_path, state)
+                        result = run_campaign(config_path, directory / 'campaign',
+                                              proposal_protocol=state.get('proposal_protocol', 1))
                     outcome = dict(status=result['status'], campaign=str(directory / 'campaign' / 'campaign.json'),
                                    evidence=result.get('evidence'))
                     if result['status'] in PROMOTABLE:

@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -45,6 +46,27 @@ def backend_result(log):
         if isinstance(event, dict) and event.get('event') == 'result':
             result = event.get('result')
     return result if isinstance(result, dict) else None
+
+
+def quota_signal(log):
+    """Return retry details when the backend refused the turn for an exhausted quota."""
+    for line in log.splitlines():
+        if not line.startswith('AGY_ERROR:'):
+            continue
+        try:
+            error = json.loads(line.removeprefix('AGY_ERROR:'))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(error, dict) or (error.get('status') != 'RESOURCE_EXHAUSTED'
+                                           and error.get('error_code') != 429):
+            continue
+        reset = re.search(r'Resets in (?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?', str(error.get('short_error', '')))
+        seconds = None
+        if reset and any(reset.groups()):
+            hours, minutes, secs = (int(part or 0) for part in reset.groups())
+            seconds = hours * 3600 + minutes * 60 + secs
+        return dict(retry_after_seconds=seconds, error_id=error.get('error_id'))
+    return None
 
 
 def dispatch(task, repo, output, timeout=360, expected=(), *, effort=None, model=None, on_start=None, evidence=None,
@@ -143,6 +165,11 @@ def dispatch(task, repo, output, timeout=360, expected=(), *, effort=None, model
         report.update(status='failed', error=str(error))
         raise
     finally:
+        # An exhausted quota did no work; callers may retry after the reset.
+        if report['status'] in {'failed', 'backend_failed', 'missing_backend_result'} and log_path.is_file():
+            quota = quota_signal(log_path.read_text(encoding='utf-8', errors='replace'))
+            if quota is not None:
+                report.update(status='provider_quota', quota=quota)
         after = workspace_identity(repo, output)
         report['workspace_after'] = after
         report['workspace_changed'] = after != before

@@ -106,6 +106,40 @@ class DispatchTests(unittest.TestCase):
             self.assertFalse(audit['workspace_changed'])
             self.assertEqual((output / 'task.txt').read_text(), 'owned task')
 
+    def test_exhausted_quota_is_retryable_not_failed(self):
+        quota = ('AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. '
+                 'Resets in 1h2m57s.","status":"RESOURCE_EXHAUSTED","error_code":429,"error_id":"e-1"}\n')
+        for exit_code in (0, 3):
+            with self.subTest(exit_code=exit_code), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                task = root / 'task.txt'
+                task.write_text('owned task')
+                executable = root / 'agy'
+                executable.write_text('test executable')
+                output = root / 'output'
+
+                def refused(command, log, *args, **kwargs):
+                    log.write_text(quota + json.dumps(dict(event='result', result=dict(status='ERROR'))) + '\n')
+                    if exit_code:
+                        raise subprocess.CalledProcessError(exit_code, ['agy'])
+
+                with mock.patch.object(dispatch_agy.shutil, 'which', return_value=str(executable)), \
+                     mock.patch.object(dispatch_agy, 'workspace_identity', return_value={'head': 'fixed'}), \
+                     mock.patch.object(dispatch_agy.runner, 'execute', side_effect=refused):
+                    try:
+                        dispatch_agy.dispatch(task, root, output)
+                    except subprocess.CalledProcessError:
+                        self.assertEqual(exit_code, 3)
+                audit = json.loads((output / 'dispatch.json').read_text())
+                self.assertEqual(audit['status'], 'provider_quota')
+                self.assertEqual(audit['quota'], dict(retry_after_seconds=3777, error_id='e-1'))
+
+    def test_other_backend_errors_are_not_quota(self):
+        self.assertIsNone(dispatch_agy.quota_signal('AGY_ERROR: {"status":"INVALID_ARGUMENT","error_code":400}'))
+        self.assertIsNone(dispatch_agy.quota_signal('quota reached Resets in 1h'))
+        self.assertEqual(dispatch_agy.quota_signal('AGY_ERROR: {"error_code":429}'),
+                         dict(retry_after_seconds=None, error_id=None))
+
 
 if __name__ == '__main__':
     unittest.main()
