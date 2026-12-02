@@ -30,8 +30,15 @@ for name in {cases!r}:
     if name in config.get('omit', []):
         continue
     base = 1000.0 * config.get('scale', {{}}).get(name.split('/')[0], 1.0)
-    rows.append(dict(name=name, run_name=name, run_type='iteration', time_unit='ns',
-                     cpu_time=base * (1 + rng.gauss(0, config.get('noise', 0.002)))))
+    reps = int([a.split('=', 1)[1] for a in sys.argv if a.startswith('--benchmark_repetitions=')][0])
+    if reps == 1:
+        rows.append(dict(name=name, run_name=name, run_type='iteration', time_unit='ns',
+                         cpu_time=base * (1 + rng.gauss(0, config.get('noise', 0.002)))))
+        continue
+    values = sorted(base * (1 + rng.gauss(0, config.get('noise', 0.002))) for _ in range(reps))
+    for kind, value in (('mean', sum(values) / reps), ('median', values[reps // 2]), ('stddev', 1.0)):
+        rows.append(dict(name=name + '_' + kind, run_name=name, run_type='aggregate',
+                         aggregate_name=kind, time_unit='ns', cpu_time=value))
 Path(out).write_text(json.dumps(dict(context={{}}, benchmarks=rows)))
 '''
 
@@ -202,6 +209,22 @@ class PairedTests(unittest.TestCase):
             paired.validate(self.job(base, base, base, pairs=5), None)
         with self.assertRaisesRegex(ValueError, 'layout_baseline'):
             paired.validate(self.job(base, base), None)
+        with self.assertRaisesRegex(ValueError, 'process_repetitions'):
+            paired.validate(self.job(base, base, base, process_repetitions=4), None)
+
+    def test_process_repetitions_read_only_the_median_aggregate(self):
+        base = self.fake('base', {})
+        job = self.job(base, base, base, process_repetitions=5)
+        paired.validate(job, None)
+        with tempfile.TemporaryDirectory() as out:
+            with mock.patch.object(paired.runner, 'command', side_effect=lambda argv, log, timeout, cpu:
+                                   __import__('subprocess').run(argv, check=True)) as command:
+                seconds = paired.run_arm('aa', base, base, dict(job, pairs=2), Path(out))
+            argv = command.call_args_list[0].args[0]
+            self.assertIn('--benchmark_repetitions=5', argv)
+            self.assertIn('--benchmark_enable_random_interleaving=true', argv)
+            self.assertEqual(command.call_args_list[0].args[2], job['timeout'] * 5)
+        self.assertEqual({case: len(value['first']) for case, value in seconds.items()}, {c: 2 for c in CASES})
 
 
 class EvaluatorProtocolTests(unittest.TestCase):

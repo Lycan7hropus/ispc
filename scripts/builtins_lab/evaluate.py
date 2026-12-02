@@ -149,8 +149,12 @@ def validate_policy(policy):
         profile = policy['screen']
         if policy.get('protocol') != 'paired':
             raise ValueError('screen profile requires paired T1')
-        if not isinstance(profile, dict) or set(profile) != {'pairs', 'cases'}:
-            raise ValueError('screen profile must contain exactly pairs and cases')
+        if not isinstance(profile, dict) or not {'pairs', 'cases'} <= set(profile) <= {
+                'pairs', 'cases', 'process_repetitions'}:
+            raise ValueError('screen profile must contain pairs and cases, and optionally process_repetitions')
+        repetitions = profile.get('process_repetitions', 1)
+        if type(repetitions) is not int or repetitions not in range(1, 16, 2):
+            raise ValueError('screen process_repetitions must be an odd integer from 1 to 15')
         if type(profile['pairs']) is not int or not paired.MIN_PAIRS <= profile['pairs'] <= policy['pairs']:
             raise ValueError(f'screen pairs must be an integer from {paired.MIN_PAIRS} to the policy pairs')
         cases = profile['cases']
@@ -547,6 +551,8 @@ class Evaluation:
                 # A CI narrows with sqrt(pairs): widen the A/A bounds so the short screen
                 # tests the same host stability as the full gate, not a stricter one.
                 job['aa_bound_scale'] = (self.policy['pairs'] / screen['pairs']) ** 0.5
+                if screen.get('process_repetitions', 1) > 1:
+                    job['process_repetitions'] = screen['process_repetitions']
             if confirmation:
                 job['cpu'] = self.report['discovery']['measurement_cpu']
             else:

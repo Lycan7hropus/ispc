@@ -72,6 +72,9 @@ def validate(job, thresholds):
     if 'min_time' in job and (type(job['min_time']) not in (int, float)
                               or not math.isfinite(job['min_time']) or not 0 < job['min_time'] <= 10):
         raise ValueError('min_time must be positive and at most 10 seconds')
+    if 'process_repetitions' in job and (type(job['process_repetitions']) is not int
+                                         or job['process_repetitions'] not in range(1, 16, 2)):
+        raise ValueError('process_repetitions must be an odd integer from 1 to 15')
     cases = job.get('expected_cases')
     if not isinstance(cases, list) or not cases or len(set(cases)) != len(cases):
         raise ValueError('expected_cases must be a nonempty list of unique names')
@@ -92,14 +95,21 @@ def validate(job, thresholds):
         raise ValueError('frozen thresholds must cover exactly the expected cases')
 
 
-def read_single(path, metric, expected):
-    """One process, one repetition: every expected case exactly once, positive and finite."""
+def read_single(path, metric, expected, repetitions=1):
+    """One process: every expected case exactly once, positive and finite.
+
+    With repetitions > 1 the process interleaves repetitions and only the median
+    aggregate is read, which damps process-level slowdowns (A/A pilot 2026-12-02).
+    """
     doc = json.loads(Path(path).read_text())
     cases = {}
     for row in doc['benchmarks']:
         if row.get('error_occurred'):
             raise ValueError(f"benchmark failed: {row.get('name')}: {row.get('error_message')}")
-        if row.get('run_type', 'iteration') != 'iteration':
+        if repetitions > 1:
+            if row.get('run_type') != 'aggregate' or row.get('aggregate_name') != 'median':
+                continue
+        elif row.get('run_type', 'iteration') != 'iteration':
             continue
         name = row.get('run_name', row['name'])
         value = row[metric] * runner.UNITS[row['time_unit']]
@@ -115,6 +125,9 @@ def run_arm(label, first, second, job, out):
     """Return {case: {'first': [s...], 'second': [s...]}} over job['pairs'] AB/BA pairs."""
     seconds = {case: dict(first=[], second=[]) for case in job['expected_cases']}
     min_time = [f"--benchmark_min_time={job['min_time']}s"] if 'min_time' in job else []
+    repetitions = job.get('process_repetitions', 1)
+    sampling = ([f'--benchmark_repetitions={repetitions}', '--benchmark_enable_random_interleaving=true',
+                 '--benchmark_report_aggregates_only=true'] if repetitions > 1 else ['--benchmark_repetitions=1'])
     for index in range(job['pairs']):
         order = [('first', first), ('second', second)]
         if index % 2:
@@ -122,10 +135,11 @@ def run_arm(label, first, second, job, out):
         for role, binary in order:
             stem = out / f'{label}-{index:03d}-{role}'
             raw = stem.with_suffix('.json')
-            runner.command([str(binary), '--benchmark_repetitions=1', '--benchmark_out_format=json',
+            runner.command([str(binary), *sampling, '--benchmark_out_format=json',
                             f'--benchmark_out={raw}', f"--benchmark_filter={job['filter']}", *min_time],
-                           stem.with_suffix('.log'), job['timeout'], job['cpu'])
-            for case, value in read_single(raw, job.get('metric', 'cpu_time'), job['expected_cases']).items():
+                           stem.with_suffix('.log'), job['timeout'] * repetitions, job['cpu'])
+            for case, value in read_single(raw, job.get('metric', 'cpu_time'), job['expected_cases'],
+                                           repetitions).items():
                 seconds[case][role].append(value)
     return seconds
 
