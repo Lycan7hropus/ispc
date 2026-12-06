@@ -428,7 +428,6 @@ define_down_avgs()
 ;; dot product
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; popcnt (int64 varying)
 
 declare i1 @llvm.is.constant.v8i16(<8 x i16>) nounwind readnone
 declare i64 @llvm.ctpop.i64(i64) nounwind readnone

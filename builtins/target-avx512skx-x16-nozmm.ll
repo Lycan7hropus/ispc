@@ -1276,7 +1276,6 @@ scalar_path:
 bmi2_pdep_pext()
 
 ;; int64 varying popcnt: nibble-LUT YMM lowering via ctpop.v4i64, narrowed per YMM with vpmovqd.
-;; Constant partial masks keep the scalar ctpop path (inactive lanes folded to zero).
 declare i64 @llvm.ctpop.i64(i64) nounwind readnone
 declare <4 x i64> @llvm.ctpop.v4i64(<4 x i64>) nounwind readnone
 define(`popcnt64_lane', `

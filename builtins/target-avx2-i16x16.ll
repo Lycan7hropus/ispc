@@ -502,8 +502,6 @@ define <16 x float> @__rcp_fast_varying_float(<16 x float> %v) nounwind readnone
   ret <16 x float> %ret
 }
 
-;; varying int64 popcnt: vector ctpop for all-on and dynamic masks;
-;; unrolled scalar popcnt only for compile-time masks with at most 8 active lanes.
 declare i16 @llvm.ctpop.i16(i16) nounwind readnone
 declare i64 @llvm.ctpop.i64(i64) nounwind readnone
 declare <16 x i64> @llvm.ctpop.v16i64(<16 x i64>) nounwind readnone
@@ -848,9 +846,8 @@ vector:
   %sum2 = add <WIDTH x i32> %cnt, %sh8
   %sh16 = lshr <WIDTH x i32> %sum2, <i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16>
   %sum4 = add <WIDTH x i32> %sum2, %sh16
-  %lane_mask = sext <WIDTH x i1> %mask_as_i1 to <WIDTH x i32>
-  %keep = and <WIDTH x i32> %lane_mask, <i32 255, i32 255, i32 255, i32 255, i32 255, i32 255, i32 255, i32 255, i32 255, i32 255, i32 255, i32 255, i32 255, i32 255, i32 255, i32 255>
-  %vmasked = and <WIDTH x i32> %sum4, %keep
+  %count = and <WIDTH x i32> %sum4, const_vector(i32, 255)
+  %vmasked = select <WIDTH x i1> %mask_as_i1, <WIDTH x i32> %count, <WIDTH x i32> zeroinitializer
   ret <WIDTH x i32> %vmasked
 }
 

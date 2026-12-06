@@ -260,7 +260,6 @@ define i64 @__reduce_max_uint64(<8 x i64>) nounwind readnone {
 reduce_equal(8)
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; popcnt int64 varying
 ;; Full mask: native vector ctpop (SSE2 byte-SWAR + psadbw in XMM regs).
 ;; Any other mask: per-lane scalar ctpop, masked.  A compile-time constant
 ;; mask folds the branch so inactive lanes are eliminated, as in the stock path.
@@ -311,7 +310,8 @@ masked_path:
   %i5 = insertelement <8 x i32> %i4, i32 %t5, i32 5
   %i6 = insertelement <8 x i32> %i5, i32 %t6, i32 6
   %i7 = insertelement <8 x i32> %i6, i32 %t7, i32 7
-  %sm = and <8 x i32> %i7, %1
+  %active = trunc <8 x i32> %1 to <8 x i1>
+  %sm = select <8 x i1> %active, <8 x i32> %i7, <8 x i32> zeroinitializer
   br label %done
 
 done:

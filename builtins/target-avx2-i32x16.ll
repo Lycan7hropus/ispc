@@ -748,15 +748,12 @@ check_odd:
 ; mask folds to no blend at all.
 even_half:
   %ev = shufflevector <16 x i64> %0, <16 x i64> poison, <8 x i32> <i32 0, i32 4, i32 2, i32 6, i32 8, i32 12, i32 10, i32 14>
-  ; Ignore inactive lanes before deciding whether byte counts suffice.
   %ev_test_lanes = shufflevector <16 x i32> %mask, <16 x i32> poison, <8 x i32> <i32 0, i32 4, i32 2, i32 6, i32 8, i32 12, i32 10, i32 14>
   %ev_test_active = trunc <8 x i32> %ev_test_lanes to <8 x i1>
   %ev_high = and <8 x i64> %ev, <i64 -256, i64 -256, i64 -256, i64 -256, i64 -256, i64 -256, i64 -256, i64 -256>
   %ev_live_high = select <8 x i1> %ev_test_active, <8 x i64> %ev_high, <8 x i64> zeroinitializer
   ; Freeze each lane before reduction so defined high bits reach the test.
   %ev_defined_high = freeze <8 x i64> %ev_live_high
-  ; Decide at compile time only: proven byte operands fold to a constant here,
-  ; and ISPC lowers an unresolved test to false, leaving no runtime guard.
   %ev_high_dwords = bitcast <8 x i64> %ev_defined_high to <16 x i32>
   %ev_high_known = call i1 @__is_compile_time_constant_varying_int32(<16 x i32> %ev_high_dwords)
   br i1 %ev_high_known, label %even_known, label %even_wide
@@ -778,7 +775,6 @@ even_wide:
   %ev_mask_as_i1 = trunc <8 x i32> %ev_lanes to <8 x i1>
   %ev_masked = select <8 x i1> %ev_mask_as_i1, <8 x i64> %ev_ord, <8 x i64> zeroinitializer
   %ev_res = bitcast <8 x i64> %ev_masked to <16 x i32>
-  ; Expose the 0..64 result range to a subsequent inlined count.
   %ev_bounded = and <16 x i32> %ev_res, const_vector(i32, 127)
   ret <16 x i32> %ev_bounded
 

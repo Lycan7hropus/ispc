@@ -652,7 +652,6 @@ gen_gather_factored(double)
 ;; dot product
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; popcnt
 
 declare i1 @llvm.is.constant.v16i32(<16 x i32>) nounwind readnone
 declare i64 @llvm.ctpop.i64(i64) nounwind readnone
