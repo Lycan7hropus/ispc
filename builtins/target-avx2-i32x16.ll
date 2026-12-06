@@ -697,22 +697,133 @@ scalar_path:
 
 declare i64 @llvm.ctpop.i64(i64) nounwind readnone
 declare <16 x i64> @llvm.ctpop.v16i64(<16 x i64>) nounwind readnone
+declare <8 x i64> @llvm.ctpop.v8i64(<8 x i64>) nounwind readnone
+declare <64 x i8> @llvm.ctpop.v64i8(<64 x i8>) nounwind readnone
+declare i64 @llvm.vector.reduce.or.v8i64(<8 x i64>) nounwind readnone
+declare <4 x i64> @llvm.x86.avx2.psad.bw(<32 x i8>, <32 x i8>) nounwind readnone
+
+; Biased nibble tables: the low table holds 4 plus the nibble count and the
+; high table 4 minus it, so the VPSADBW absolute difference of the lookups is
+; the byte count and its qword sum is the 64-bit count, with no VPADDB.
+define internal <4 x i64> @__popcnt_int64_v4_sad(<4 x i64> %v) nounwind readnone alwaysinline {
+  %v_bytes = bitcast <4 x i64> %v to <32 x i8>
+  %lo = and <32 x i8> %v_bytes, <i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15>
+  %v_shr4 = lshr <4 x i64> %v, <i64 4, i64 4, i64 4, i64 4>
+  %v_shr4_bytes = bitcast <4 x i64> %v_shr4 to <32 x i8>
+  %hi = and <32 x i8> %v_shr4_bytes, <i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15>
+  %plus_lo = call <32 x i8> @llvm.x86.avx2.pshuf.b(<32 x i8> <i8 4, i8 5, i8 5, i8 6, i8 5, i8 6, i8 6, i8 7, i8 5, i8 6, i8 6, i8 7, i8 6, i8 7, i8 7, i8 8, i8 4, i8 5, i8 5, i8 6, i8 5, i8 6, i8 6, i8 7, i8 5, i8 6, i8 6, i8 7, i8 6, i8 7, i8 7, i8 8>, <32 x i8> %lo)
+  %minus_hi = call <32 x i8> @llvm.x86.avx2.pshuf.b(<32 x i8> <i8 4, i8 3, i8 3, i8 2, i8 3, i8 2, i8 2, i8 1, i8 3, i8 2, i8 2, i8 1, i8 2, i8 1, i8 1, i8 0, i8 4, i8 3, i8 3, i8 2, i8 3, i8 2, i8 2, i8 1, i8 3, i8 2, i8 2, i8 1, i8 2, i8 1, i8 1, i8 0>, <32 x i8> %hi)
+  ; The range keeps the 0..64 count known to later folds, as llvm.ctpop does.
+  %sum = call range(i64 0, 65) <4 x i64> @llvm.x86.avx2.psad.bw(<32 x i8> %plus_lo, <32 x i8> %minus_hi)
+  ret <4 x i64> %sum
+}
 
 define <16 x i32> @__popcnt_int64_varying(<16 x i64> %0, <16 x i32> %mask) nounwind readnone alwaysinline {
   %mask_known = call i1 @__is_compile_time_constant_mask(<16 x i32> %mask)
-  br i1 %mask_known, label %known_mask, label %simd
+  br i1 %mask_known, label %known_mask, label %dyn_simd
 
 known_mask:
   %m = call i64 @__movmsk(<16 x i32> %mask)
   %all_on = icmp eq i64 %m, 65535
-  br i1 %all_on, label %simd, label %scalar_partial
+  br i1 %all_on, label %dyn_simd, label %check_even
 
-simd:
-  %call = call <16 x i64> @llvm.ctpop.v16i64(<16 x i64> %0)
-  %trunc = trunc <16 x i64> %call to <16 x i32>
-  %mask_as_i1 = trunc <16 x i32> %mask to <16 x i1>
-  %masked = select <16 x i1> %mask_as_i1, <16 x i32> %trunc, <16 x i32> zeroinitializer
-  ret <16 x i32> %masked
+check_even:
+  %m_cnt = call i64 @llvm.ctpop.i64(i64 %m)
+  %m_dense = icmp ugt i64 %m_cnt, 3
+  %m_odd_bits = and i64 %m, 43690
+  %m_even_only = icmp eq i64 %m_odd_bits, 0
+  %use_even = and i1 %m_dense, %m_even_only
+  br i1 %use_even, label %even_half, label %check_odd
+
+check_odd:
+  %m_even_bits = and i64 %m, 21845
+  %m_odd_only = icmp eq i64 %m_even_bits, 0
+  %use_odd = and i1 %m_dense, %m_odd_only
+  br i1 %use_odd, label %odd_half, label %scalar_partial
+
+; Lanes 0,4,2,6 of each 256-bit pair are one vpunpcklqdq and 1,5,3,7 one
+; vpunpckhqdq. Counts fit in the low dword, so a qword permute and bitcast
+; leave each count in its own lane and zero in the neighbouring lane.
+; The mask is applied per qword before the bitcast, so an exact even or odd
+; mask folds to no blend at all.
+even_half:
+  %ev = shufflevector <16 x i64> %0, <16 x i64> poison, <8 x i32> <i32 0, i32 4, i32 2, i32 6, i32 8, i32 12, i32 10, i32 14>
+  ; Ignore inactive lanes before deciding whether byte counts suffice.
+  %ev_test_lanes = shufflevector <16 x i32> %mask, <16 x i32> poison, <8 x i32> <i32 0, i32 4, i32 2, i32 6, i32 8, i32 12, i32 10, i32 14>
+  %ev_test_active = trunc <8 x i32> %ev_test_lanes to <8 x i1>
+  %ev_high = and <8 x i64> %ev, <i64 -256, i64 -256, i64 -256, i64 -256, i64 -256, i64 -256, i64 -256, i64 -256>
+  %ev_live_high = select <8 x i1> %ev_test_active, <8 x i64> %ev_high, <8 x i64> zeroinitializer
+  ; Freeze each lane before reduction so defined high bits reach the test.
+  %ev_defined_high = freeze <8 x i64> %ev_live_high
+  ; Decide at compile time only: proven byte operands fold to a constant here,
+  ; and ISPC lowers an unresolved test to false, leaving no runtime guard.
+  %ev_high_dwords = bitcast <8 x i64> %ev_defined_high to <16 x i32>
+  %ev_high_known = call i1 @__is_compile_time_constant_varying_int32(<16 x i32> %ev_high_dwords)
+  br i1 %ev_high_known, label %even_known, label %even_wide
+
+even_known:
+  %ev_any_high = call i64 @llvm.vector.reduce.or.v8i64(<8 x i64> %ev_defined_high)
+  %ev_use_wide = icmp ne i64 %ev_any_high, 0
+  br i1 %ev_use_wide, label %even_wide, label %even_byte
+
+even_wide:
+  ; Biased VPSADBW kernel with no VPADDB; its range still folds the bound below.
+  %ev_q0 = shufflevector <8 x i64> %ev, <8 x i64> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 3>
+  %ev_q1 = shufflevector <8 x i64> %ev, <8 x i64> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>
+  %ev_c0 = call <4 x i64> @__popcnt_int64_v4_sad(<4 x i64> %ev_q0)
+  %ev_c1 = call <4 x i64> @__popcnt_int64_v4_sad(<4 x i64> %ev_q1)
+  %ev_cnt = shufflevector <4 x i64> %ev_c0, <4 x i64> %ev_c1, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
+  %ev_ord = shufflevector <8 x i64> %ev_cnt, <8 x i64> poison, <8 x i32> <i32 0, i32 2, i32 1, i32 3, i32 4, i32 6, i32 5, i32 7>
+  %ev_lanes = shufflevector <16 x i32> %mask, <16 x i32> poison, <8 x i32> <i32 0, i32 2, i32 4, i32 6, i32 8, i32 10, i32 12, i32 14>
+  %ev_mask_as_i1 = trunc <8 x i32> %ev_lanes to <8 x i1>
+  %ev_masked = select <8 x i1> %ev_mask_as_i1, <8 x i64> %ev_ord, <8 x i64> zeroinitializer
+  %ev_res = bitcast <8 x i64> %ev_masked to <16 x i32>
+  ; Expose the 0..64 result range to a subsequent inlined count.
+  %ev_bounded = and <16 x i32> %ev_res, const_vector(i32, 127)
+  ret <16 x i32> %ev_bounded
+
+even_byte:
+  %ev_dwords = trunc <16 x i64> %0 to <16 x i32>
+  %ev_byte_mask = and <16 x i32> %mask, <i32 1, i32 0, i32 1, i32 0, i32 1, i32 0, i32 1, i32 0, i32 1, i32 0, i32 1, i32 0, i32 1, i32 0, i32 1, i32 0>
+  %ev_byte_active = trunc <16 x i32> %ev_byte_mask to <16 x i1>
+  %ev_selected = select <16 x i1> %ev_byte_active, <16 x i32> %ev_dwords, <16 x i32> zeroinitializer
+  %ev_low_bytes = and <16 x i32> %ev_selected, const_vector(i32, 255)
+  %ev_bytes = bitcast <16 x i32> %ev_low_bytes to <64 x i8>
+  %ev_byte_cnt = call <64 x i8> @llvm.ctpop.v64i8(<64 x i8> %ev_bytes)
+  %ev_byte_res = bitcast <64 x i8> %ev_byte_cnt to <16 x i32>
+  %ev_byte_bounded = and <16 x i32> %ev_byte_res, const_vector(i32, 15)
+  ret <16 x i32> %ev_byte_bounded
+
+odd_half:
+  %od = shufflevector <16 x i64> %0, <16 x i64> poison, <8 x i32> <i32 1, i32 5, i32 3, i32 7, i32 9, i32 13, i32 11, i32 15>
+  %od_cnt = call <8 x i64> @llvm.ctpop.v8i64(<8 x i64> %od)
+  %od_hi = shl <8 x i64> %od_cnt, <i64 32, i64 32, i64 32, i64 32, i64 32, i64 32, i64 32, i64 32>
+  %od_ord = shufflevector <8 x i64> %od_hi, <8 x i64> poison, <8 x i32> <i32 0, i32 2, i32 1, i32 3, i32 4, i32 6, i32 5, i32 7>
+  %od_lanes = shufflevector <16 x i32> %mask, <16 x i32> poison, <8 x i32> <i32 1, i32 3, i32 5, i32 7, i32 9, i32 11, i32 13, i32 15>
+  %od_mask_as_i1 = trunc <8 x i32> %od_lanes to <8 x i1>
+  %od_masked = select <8 x i1> %od_mask_as_i1, <8 x i64> %od_ord, <8 x i64> zeroinitializer
+  %od_res = bitcast <8 x i64> %od_masked to <16 x i32>
+  ret <16 x i32> %od_res
+
+; Runtime and all-on masks both take this path. The kernel's range attribute
+; keeps the 0..64 count known to later inlined counts, as llvm.ctpop did, and
+; a constant all-on mask folds the select away.
+dyn_simd:
+  %dq_0 = shufflevector <16 x i64> %0, <16 x i64> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 3>
+  %dq_1 = shufflevector <16 x i64> %0, <16 x i64> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>
+  %dq_2 = shufflevector <16 x i64> %0, <16 x i64> poison, <4 x i32> <i32 8, i32 9, i32 10, i32 11>
+  %dq_3 = shufflevector <16 x i64> %0, <16 x i64> poison, <4 x i32> <i32 12, i32 13, i32 14, i32 15>
+  %dc_0 = call <4 x i64> @__popcnt_int64_v4_sad(<4 x i64> %dq_0)
+  %dc_1 = call <4 x i64> @__popcnt_int64_v4_sad(<4 x i64> %dq_1)
+  %dc_2 = call <4 x i64> @__popcnt_int64_v4_sad(<4 x i64> %dq_2)
+  %dc_3 = call <4 x i64> @__popcnt_int64_v4_sad(<4 x i64> %dq_3)
+  %dc_lo = shufflevector <4 x i64> %dc_0, <4 x i64> %dc_1, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
+  %dc_hi = shufflevector <4 x i64> %dc_2, <4 x i64> %dc_3, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
+  %dc = shufflevector <8 x i64> %dc_lo, <8 x i64> %dc_hi, <16 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>
+  %dc_trunc = trunc <16 x i64> %dc to <16 x i32>
+  %dmask_as_i1 = trunc <16 x i32> %mask to <16 x i1>
+  %dmasked = select <16 x i1> %dmask_as_i1, <16 x i32> %dc_trunc, <16 x i32> zeroinitializer
+  ret <16 x i32> %dmasked
 
 scalar_partial:
   %e0 = extractelement <16 x i64> %0, i32 0

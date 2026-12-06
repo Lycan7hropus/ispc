@@ -260,6 +260,66 @@ define i64 @__reduce_max_uint64(<8 x i64>) nounwind readnone {
 reduce_equal(8)
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; popcnt int64 varying
+;; Full mask: native vector ctpop (SSE2 byte-SWAR + psadbw in XMM regs).
+;; Any other mask: per-lane scalar ctpop, masked.  A compile-time constant
+;; mask folds the branch so inactive lanes are eliminated, as in the stock path.
+declare <8 x i64> @llvm.ctpop.v8i64(<8 x i64>) nounwind readnone
+declare i64 @llvm.ctpop.i64(i64) nounwind readnone
+
+define <8 x i32> @__popcnt_int64_varying(<8 x i64>, <8 x i32>) nounwind readnone alwaysinline {
+  %lanemask = icmp eq <8 x i32> %1, <i32 -1, i32 -1, i32 -1, i32 -1, i32 -1, i32 -1, i32 -1, i32 -1>
+  %bits = bitcast <8 x i1> %lanemask to i8
+  %full = icmp eq i8 %bits, -1
+  br i1 %full, label %full_path, label %masked_path
+
+full_path:
+  %vc = call <8 x i64> @llvm.ctpop.v8i64(<8 x i64> %0)
+  %vt = trunc <8 x i64> %vc to <8 x i32>
+  br label %done
+
+masked_path:
+  %e0 = extractelement <8 x i64> %0, i32 0
+  %e1 = extractelement <8 x i64> %0, i32 1
+  %e2 = extractelement <8 x i64> %0, i32 2
+  %e3 = extractelement <8 x i64> %0, i32 3
+  %e4 = extractelement <8 x i64> %0, i32 4
+  %e5 = extractelement <8 x i64> %0, i32 5
+  %e6 = extractelement <8 x i64> %0, i32 6
+  %e7 = extractelement <8 x i64> %0, i32 7
+  %c0 = call i64 @llvm.ctpop.i64(i64 %e0)
+  %c1 = call i64 @llvm.ctpop.i64(i64 %e1)
+  %c2 = call i64 @llvm.ctpop.i64(i64 %e2)
+  %c3 = call i64 @llvm.ctpop.i64(i64 %e3)
+  %c4 = call i64 @llvm.ctpop.i64(i64 %e4)
+  %c5 = call i64 @llvm.ctpop.i64(i64 %e5)
+  %c6 = call i64 @llvm.ctpop.i64(i64 %e6)
+  %c7 = call i64 @llvm.ctpop.i64(i64 %e7)
+  %t0 = trunc i64 %c0 to i32
+  %t1 = trunc i64 %c1 to i32
+  %t2 = trunc i64 %c2 to i32
+  %t3 = trunc i64 %c3 to i32
+  %t4 = trunc i64 %c4 to i32
+  %t5 = trunc i64 %c5 to i32
+  %t6 = trunc i64 %c6 to i32
+  %t7 = trunc i64 %c7 to i32
+  %i0 = insertelement <8 x i32> poison, i32 %t0, i32 0
+  %i1 = insertelement <8 x i32> %i0, i32 %t1, i32 1
+  %i2 = insertelement <8 x i32> %i1, i32 %t2, i32 2
+  %i3 = insertelement <8 x i32> %i2, i32 %t3, i32 3
+  %i4 = insertelement <8 x i32> %i3, i32 %t4, i32 4
+  %i5 = insertelement <8 x i32> %i4, i32 %t5, i32 5
+  %i6 = insertelement <8 x i32> %i5, i32 %t6, i32 6
+  %i7 = insertelement <8 x i32> %i6, i32 %t7, i32 7
+  %sm = and <8 x i32> %i7, %1
+  br label %done
+
+done:
+  %r = phi <8 x i32> [ %vt, %full_path ], [ %sm, %masked_path ]
+  ret <8 x i32> %r
+}
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; unaligned loads/loads+broadcasts
 
 

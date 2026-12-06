@@ -426,3 +426,96 @@ define_down_avgs()
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; dot product
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; popcnt (int64 varying)
+
+declare i1 @llvm.is.constant.v8i16(<8 x i16>) nounwind readnone
+declare i64 @llvm.ctpop.i64(i64) nounwind readnone
+declare <16 x i8> @llvm.x86.ssse3.pshuf.b.128(<16 x i8>, <16 x i8>) nounwind readnone
+declare <2 x i64> @llvm.x86.sse2.psad.bw(<16 x i8>, <16 x i8>) nounwind readnone
+
+define internal <2 x i64> @__popcnt_v2i64_ssse3(<2 x i64> %x) nounwind readnone alwaysinline {
+  %xb = bitcast <2 x i64> %x to <16 x i8>
+  %lo = and <16 x i8> %xb, <i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15,
+                            i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15>
+  %xw = bitcast <2 x i64> %x to <8 x i16>
+  %xw_shr = lshr <8 x i16> %xw, <i16 4, i16 4, i16 4, i16 4, i16 4, i16 4, i16 4, i16 4>
+  %xb_shr = bitcast <8 x i16> %xw_shr to <16 x i8>
+  %hi = and <16 x i8> %xb_shr, <i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15,
+                                i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15>
+  %lut = bitcast <16 x i8> <i8 0, i8 1, i8 1, i8 2, i8 1, i8 2, i8 2, i8 3,
+                            i8 1, i8 2, i8 2, i8 3, i8 2, i8 3, i8 3, i8 4> to <16 x i8>
+  %c_lo = call <16 x i8> @llvm.x86.ssse3.pshuf.b.128(<16 x i8> %lut, <16 x i8> %lo)
+  %c_hi = call <16 x i8> @llvm.x86.ssse3.pshuf.b.128(<16 x i8> %lut, <16 x i8> %hi)
+  %c_sum = add <16 x i8> %c_lo, %c_hi
+  %sad = call <2 x i64> @llvm.x86.sse2.psad.bw(<16 x i8> %c_sum, <16 x i8> zeroinitializer)
+  ret <2 x i64> %sad
+}
+
+define <8 x i32> @__popcnt_int64_varying(<8 x i64> %v, <8 x i16> %mask) nounwind readnone alwaysinline {
+  %is_const = call i1 @llvm.is.constant.v8i16(<8 x i16> %mask)
+  %mask_bits = bitcast <8 x i16> %mask to i128
+  %is_all_ones = icmp eq i128 %mask_bits, -1
+  %not_all_ones = xor i1 %is_all_ones, true
+  %use_scalar = and i1 %is_const, %not_all_ones
+  br i1 %use_scalar, label %scalar, label %simd
+
+scalar:
+  %e0 = extractelement <8 x i64> %v, i32 0
+  %c0 = call i64 @llvm.ctpop.i64(i64 %e0)
+  %t0 = trunc i64 %c0 to i32
+  %r0 = insertelement <8 x i32> poison, i32 %t0, i32 0
+  %e1 = extractelement <8 x i64> %v, i32 1
+  %c1 = call i64 @llvm.ctpop.i64(i64 %e1)
+  %t1 = trunc i64 %c1 to i32
+  %r1 = insertelement <8 x i32> %r0, i32 %t1, i32 1
+  %e2 = extractelement <8 x i64> %v, i32 2
+  %c2 = call i64 @llvm.ctpop.i64(i64 %e2)
+  %t2 = trunc i64 %c2 to i32
+  %r2 = insertelement <8 x i32> %r1, i32 %t2, i32 2
+  %e3 = extractelement <8 x i64> %v, i32 3
+  %c3 = call i64 @llvm.ctpop.i64(i64 %e3)
+  %t3 = trunc i64 %c3 to i32
+  %r3 = insertelement <8 x i32> %r2, i32 %t3, i32 3
+  %e4 = extractelement <8 x i64> %v, i32 4
+  %c4 = call i64 @llvm.ctpop.i64(i64 %e4)
+  %t4 = trunc i64 %c4 to i32
+  %r4 = insertelement <8 x i32> %r3, i32 %t4, i32 4
+  %e5 = extractelement <8 x i64> %v, i32 5
+  %c5 = call i64 @llvm.ctpop.i64(i64 %e5)
+  %t5 = trunc i64 %c5 to i32
+  %r5 = insertelement <8 x i32> %r4, i32 %t5, i32 5
+  %e6 = extractelement <8 x i64> %v, i32 6
+  %c6 = call i64 @llvm.ctpop.i64(i64 %e6)
+  %t6 = trunc i64 %c6 to i32
+  %r6 = insertelement <8 x i32> %r5, i32 %t6, i32 6
+  %e7 = extractelement <8 x i64> %v, i32 7
+  %c7 = call i64 @llvm.ctpop.i64(i64 %e7)
+  %t7 = trunc i64 %c7 to i32
+  %r7 = insertelement <8 x i32> %r6, i32 %t7, i32 7
+  %smask_i1 = icmp ne <8 x i16> %mask, zeroinitializer
+  %sres = select <8 x i1> %smask_i1, <8 x i32> %r7, <8 x i32> zeroinitializer
+  ret <8 x i32> %sres
+
+simd:
+  %v0 = shufflevector <8 x i64> %v, <8 x i64> poison, <2 x i32> <i32 0, i32 1>
+  %v1 = shufflevector <8 x i64> %v, <8 x i64> poison, <2 x i32> <i32 2, i32 3>
+  %v2 = shufflevector <8 x i64> %v, <8 x i64> poison, <2 x i32> <i32 4, i32 5>
+  %v3 = shufflevector <8 x i64> %v, <8 x i64> poison, <2 x i32> <i32 6, i32 7>
+  %s0 = call <2 x i64> @__popcnt_v2i64_ssse3(<2 x i64> %v0)
+  %s1 = call <2 x i64> @__popcnt_v2i64_ssse3(<2 x i64> %v1)
+  %s2 = call <2 x i64> @__popcnt_v2i64_ssse3(<2 x i64> %v2)
+  %s3 = call <2 x i64> @__popcnt_v2i64_ssse3(<2 x i64> %v3)
+  %s0_32 = bitcast <2 x i64> %s0 to <4 x i32>
+  %s1_32 = bitcast <2 x i64> %s1 to <4 x i32>
+  %s2_32 = bitcast <2 x i64> %s2 to <4 x i32>
+  %s3_32 = bitcast <2 x i64> %s3 to <4 x i32>
+  %lo4 = shufflevector <4 x i32> %s0_32, <4 x i32> %s1_32, <4 x i32> <i32 0, i32 2, i32 4, i32 6>
+  %hi4 = shufflevector <4 x i32> %s2_32, <4 x i32> %s3_32, <4 x i32> <i32 0, i32 2, i32 4, i32 6>
+  %res8 = shufflevector <4 x i32> %lo4, <4 x i32> %hi4, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
+  %clamped = and <8 x i32> %res8, <i32 127, i32 127, i32 127, i32 127, i32 127, i32 127, i32 127, i32 127>
+  %mask_i1 = icmp ne <8 x i16> %mask, zeroinitializer
+  %masked = select <8 x i1> %mask_i1, <8 x i32> %clamped, <8 x i32> zeroinitializer
+  ret <8 x i32> %masked
+}

@@ -1274,3 +1274,57 @@ scalar_path:
 ;; parallel bit deposit/extract
 
 bmi2_pdep_pext()
+
+;; int64 varying popcnt: nibble-LUT YMM lowering via ctpop.v4i64, narrowed per YMM with vpmovqd.
+;; Constant partial masks keep the scalar ctpop path (inactive lanes folded to zero).
+declare i64 @llvm.ctpop.i64(i64) nounwind readnone
+declare <4 x i64> @llvm.ctpop.v4i64(<4 x i64>) nounwind readnone
+define(`popcnt64_lane', `
+  %se$1 = extractelement <16 x i64> %vm, i32 $1
+  %sc$1 = call i64 @llvm.ctpop.i64(i64 %se$1)
+  %st$1 = trunc i64 %sc$1 to i32
+  %sr$1 = insertelement <16 x i32> $2, i32 %st$1, i32 $1
+')
+
+define <16 x i32> @__popcnt_int64_varying(<16 x i64> %v, <WIDTH x MASK> %mask) nounwind readnone alwaysinline {
+  %isc = call i1 @__is_compile_time_constant_mask(<WIDTH x MASK> %mask)
+  %mask_i16 = call i16 @__cast_mask_to_i16(<WIDTH x MASK> %mask)
+  %notall = icmp ne i16 %mask_i16, -1
+  %use_scalar = and i1 %isc, %notall
+  br i1 %use_scalar, label %scalar_path, label %vector_path
+
+scalar_path:
+  %vm = select <WIDTH x MASK> %mask, <16 x i64> %v, <16 x i64> zeroinitializer
+  popcnt64_lane(0, poison)
+  popcnt64_lane(1, %sr0)
+  popcnt64_lane(2, %sr1)
+  popcnt64_lane(3, %sr2)
+  popcnt64_lane(4, %sr3)
+  popcnt64_lane(5, %sr4)
+  popcnt64_lane(6, %sr5)
+  popcnt64_lane(7, %sr6)
+  popcnt64_lane(8, %sr7)
+  popcnt64_lane(9, %sr8)
+  popcnt64_lane(10, %sr9)
+  popcnt64_lane(11, %sr10)
+  popcnt64_lane(12, %sr11)
+  popcnt64_lane(13, %sr12)
+  popcnt64_lane(14, %sr13)
+  popcnt64_lane(15, %sr14)
+  ret <16 x i32> %sr15
+
+vector_path:
+  v16tov4(i64, %v, %vq0, %vq1, %vq2, %vq3)
+  %pc0 = call <4 x i64> @llvm.ctpop.v4i64(<4 x i64> %vq0)
+  %pc1 = call <4 x i64> @llvm.ctpop.v4i64(<4 x i64> %vq1)
+  %pc2 = call <4 x i64> @llvm.ctpop.v4i64(<4 x i64> %vq2)
+  %pc3 = call <4 x i64> @llvm.ctpop.v4i64(<4 x i64> %vq3)
+  %pt0 = trunc <4 x i64> %pc0 to <4 x i32>
+  %pt1 = trunc <4 x i64> %pc1 to <4 x i32>
+  %pt2 = trunc <4 x i64> %pc2 to <4 x i32>
+  %pt3 = trunc <4 x i64> %pc3 to <4 x i32>
+  %plo = shufflevector <4 x i32> %pt0, <4 x i32> %pt1, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
+  %phi = shufflevector <4 x i32> %pt2, <4 x i32> %pt3, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
+  v8tov16(i32, %plo, %phi, %pres)
+  ret <16 x i32> %pres
+}
