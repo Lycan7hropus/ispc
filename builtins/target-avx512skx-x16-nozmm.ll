@@ -1161,18 +1161,13 @@ declare <32 x i8> @llvm.x86.avx2.pshuf.b(<32 x i8>, <32 x i8>) nounwind readnone
 declare <16 x i16> @llvm.x86.avx2.pmadd.ub.sw(<32 x i8>, <32 x i8>) nounwind readnone
 declare <8 x i32> @llvm.x86.avx2.pmadd.wd(<16 x i16>, <16 x i16>) nounwind readnone
 
+;; Count nibbles with VPSHUFB and sum four byte counts with two multiply-adds.
 define internal <8 x i32> @__popcnt_v8i32(<8 x i32> %v) nounwind readnone alwaysinline {
   %b = bitcast <8 x i32> %v to <32 x i8>
-  %lo = and <32 x i8> %b, <i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15,
-                           i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15,
-                           i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15,
-                           i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15>
-  %v_shr = lshr <8 x i32> %v, <i32 4, i32 4, i32 4, i32 4, i32 4, i32 4, i32 4, i32 4>
+  %lo = and <32 x i8> %b, splat (i8 15)
+  %v_shr = lshr <8 x i32> %v, splat (i32 4)
   %b_shr = bitcast <8 x i32> %v_shr to <32 x i8>
-  %hi = and <32 x i8> %b_shr, <i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15,
-                               i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15,
-                               i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15,
-                               i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15>
+  %hi = and <32 x i8> %b_shr, splat (i8 15)
   %c_lo = call <32 x i8> @llvm.x86.avx2.pshuf.b(
       <32 x i8> <i8 0, i8 1, i8 1, i8 2, i8 1, i8 2, i8 2, i8 3,
                  i8 1, i8 2, i8 2, i8 3, i8 2, i8 3, i8 3, i8 4,
@@ -1188,17 +1183,14 @@ define internal <8 x i32> @__popcnt_v8i32(<8 x i32> %v) nounwind readnone always
   %c_byte = add <32 x i8> %c_lo, %c_hi
   %c_u16 = call <16 x i16> @llvm.x86.avx2.pmadd.ub.sw(
       <32 x i8> %c_byte,
-      <32 x i8> <i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1,
-                 i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1,
-                 i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1,
-                 i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1>)
+      <32 x i8> splat (i8 1))
   %c_i32 = call <8 x i32> @llvm.x86.avx2.pmadd.wd(
       <16 x i16> %c_u16,
-      <16 x i16> <i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1,
-                  i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1>)
+      <16 x i16> splat (i16 1))
   ret <8 x i32> %c_i32
 }
 
+;; Use two eight-lane chunks for full and runtime masks. A known partial mask uses per-lane counts.
 define <WIDTH x i32> @__popcnt_int32_varying(<WIDTH x i32> %v, <WIDTH x MASK> %mask) nounwind readnone alwaysinline {
 entry:
   %mask_known = call i1 @__is_compile_time_constant_mask(<WIDTH x MASK> %mask)
@@ -1221,51 +1213,11 @@ scalar_path:
   %e0 = extractelement <16 x i32> %v, i32 0
   %p0 = call i32 @llvm.ctpop.i32(i32 %e0)
   %r0 = insertelement <16 x i32> poison, i32 %p0, i32 0
-  %e1 = extractelement <16 x i32> %v, i32 1
-  %p1 = call i32 @llvm.ctpop.i32(i32 %e1)
-  %r1 = insertelement <16 x i32> %r0, i32 %p1, i32 1
-  %e2 = extractelement <16 x i32> %v, i32 2
-  %p2 = call i32 @llvm.ctpop.i32(i32 %e2)
-  %r2 = insertelement <16 x i32> %r1, i32 %p2, i32 2
-  %e3 = extractelement <16 x i32> %v, i32 3
-  %p3 = call i32 @llvm.ctpop.i32(i32 %e3)
-  %r3 = insertelement <16 x i32> %r2, i32 %p3, i32 3
-  %e4 = extractelement <16 x i32> %v, i32 4
-  %p4 = call i32 @llvm.ctpop.i32(i32 %e4)
-  %r4 = insertelement <16 x i32> %r3, i32 %p4, i32 4
-  %e5 = extractelement <16 x i32> %v, i32 5
-  %p5 = call i32 @llvm.ctpop.i32(i32 %e5)
-  %r5 = insertelement <16 x i32> %r4, i32 %p5, i32 5
-  %e6 = extractelement <16 x i32> %v, i32 6
-  %p6 = call i32 @llvm.ctpop.i32(i32 %e6)
-  %r6 = insertelement <16 x i32> %r5, i32 %p6, i32 6
-  %e7 = extractelement <16 x i32> %v, i32 7
-  %p7 = call i32 @llvm.ctpop.i32(i32 %e7)
-  %r7 = insertelement <16 x i32> %r6, i32 %p7, i32 7
-  %e8 = extractelement <16 x i32> %v, i32 8
-  %p8 = call i32 @llvm.ctpop.i32(i32 %e8)
-  %r8 = insertelement <16 x i32> %r7, i32 %p8, i32 8
-  %e9 = extractelement <16 x i32> %v, i32 9
-  %p9 = call i32 @llvm.ctpop.i32(i32 %e9)
-  %r9 = insertelement <16 x i32> %r8, i32 %p9, i32 9
-  %e10 = extractelement <16 x i32> %v, i32 10
-  %p10 = call i32 @llvm.ctpop.i32(i32 %e10)
-  %r10 = insertelement <16 x i32> %r9, i32 %p10, i32 10
-  %e11 = extractelement <16 x i32> %v, i32 11
-  %p11 = call i32 @llvm.ctpop.i32(i32 %e11)
-  %r11 = insertelement <16 x i32> %r10, i32 %p11, i32 11
-  %e12 = extractelement <16 x i32> %v, i32 12
-  %p12 = call i32 @llvm.ctpop.i32(i32 %e12)
-  %r12 = insertelement <16 x i32> %r11, i32 %p12, i32 12
-  %e13 = extractelement <16 x i32> %v, i32 13
-  %p13 = call i32 @llvm.ctpop.i32(i32 %e13)
-  %r13 = insertelement <16 x i32> %r12, i32 %p13, i32 13
-  %e14 = extractelement <16 x i32> %v, i32 14
-  %p14 = call i32 @llvm.ctpop.i32(i32 %e14)
-  %r14 = insertelement <16 x i32> %r13, i32 %p14, i32 14
-  %e15 = extractelement <16 x i32> %v, i32 15
-  %p15 = call i32 @llvm.ctpop.i32(i32 %e15)
-  %r15 = insertelement <16 x i32> %r14, i32 %p15, i32 15
+  forloop(lane, 1, 15, `
+  %e`'lane = extractelement <16 x i32> %v, i32 lane
+  %p`'lane = call i32 @llvm.ctpop.i32(i32 %e`'lane)
+  %r`'lane = insertelement <16 x i32> %r`'eval(lane-1), i32 %p`'lane, i32 lane
+')
   %scalar_masked = select <16 x i1> %mask, <16 x i32> %r15, <16 x i32> zeroinitializer
   ret <16 x i32> %scalar_masked
 }
@@ -1295,21 +1247,8 @@ define <16 x i32> @__popcnt_int64_varying(<16 x i64> %v, <WIDTH x MASK> %mask) n
 scalar_path:
   %vm = select <WIDTH x MASK> %mask, <16 x i64> %v, <16 x i64> zeroinitializer
   popcnt64_lane(0, poison)
-  popcnt64_lane(1, %sr0)
-  popcnt64_lane(2, %sr1)
-  popcnt64_lane(3, %sr2)
-  popcnt64_lane(4, %sr3)
-  popcnt64_lane(5, %sr4)
-  popcnt64_lane(6, %sr5)
-  popcnt64_lane(7, %sr6)
-  popcnt64_lane(8, %sr7)
-  popcnt64_lane(9, %sr8)
-  popcnt64_lane(10, %sr9)
-  popcnt64_lane(11, %sr10)
-  popcnt64_lane(12, %sr11)
-  popcnt64_lane(13, %sr12)
-  popcnt64_lane(14, %sr13)
-  popcnt64_lane(15, %sr14)
+  forloop(lane, 1, 15, `popcnt64_lane(lane, %sr`'eval(lane-1))
+')
   ret <16 x i32> %sr15
 
 vector_path:

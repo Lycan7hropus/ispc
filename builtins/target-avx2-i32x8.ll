@@ -1029,14 +1029,8 @@ declare <4 x i64> @llvm.x86.avx2.psad.bw(<32 x i8>, <32 x i8>) nounwind readnone
 
 define <4 x i64> @__popcnt_int64_x4_lookup(<4 x i64> %v) nounwind readnone alwaysinline {
   %bytes = bitcast <4 x i64> %v to <32 x i8>
-  %low = and <32 x i8> %bytes, <i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15,
-                                i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15,
-                                i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15,
-                                i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15>
-  %high = lshr <32 x i8> %bytes, <i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4,
-                                  i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4,
-                                  i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4,
-                                  i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4>
+  %low = and <32 x i8> %bytes, splat (i8 15)
+  %high = lshr <32 x i8> %bytes, splat (i8 4)
   %pos = call <32 x i8> @llvm.x86.avx2.pshuf.b(
       <32 x i8> <i8 4, i8 5, i8 5, i8 6, i8 5, i8 6, i8 6, i8 7, i8 5, i8 6, i8 6, i8 7, i8 6, i8 7, i8 7, i8 8,
                  i8 4, i8 5, i8 5, i8 6, i8 5, i8 6, i8 6, i8 7, i8 5, i8 6, i8 6, i8 7, i8 6, i8 7, i8 7, i8 8>,
@@ -1071,34 +1065,12 @@ scalar:
   %p0 = call i64 @llvm.ctpop.i64(i64 %x0)
   %t0 = trunc i64 %p0 to i32
   %s0 = insertelement <8 x i32> poison, i32 %t0, i32 0
-  %x1 = extractelement <8 x i64> %v, i32 1
-  %p1 = call i64 @llvm.ctpop.i64(i64 %x1)
-  %t1 = trunc i64 %p1 to i32
-  %s1 = insertelement <8 x i32> %s0, i32 %t1, i32 1
-  %x2 = extractelement <8 x i64> %v, i32 2
-  %p2 = call i64 @llvm.ctpop.i64(i64 %x2)
-  %t2 = trunc i64 %p2 to i32
-  %s2 = insertelement <8 x i32> %s1, i32 %t2, i32 2
-  %x3 = extractelement <8 x i64> %v, i32 3
-  %p3 = call i64 @llvm.ctpop.i64(i64 %x3)
-  %t3 = trunc i64 %p3 to i32
-  %s3 = insertelement <8 x i32> %s2, i32 %t3, i32 3
-  %x4 = extractelement <8 x i64> %v, i32 4
-  %p4 = call i64 @llvm.ctpop.i64(i64 %x4)
-  %t4 = trunc i64 %p4 to i32
-  %s4 = insertelement <8 x i32> %s3, i32 %t4, i32 4
-  %x5 = extractelement <8 x i64> %v, i32 5
-  %p5 = call i64 @llvm.ctpop.i64(i64 %x5)
-  %t5 = trunc i64 %p5 to i32
-  %s5 = insertelement <8 x i32> %s4, i32 %t5, i32 5
-  %x6 = extractelement <8 x i64> %v, i32 6
-  %p6 = call i64 @llvm.ctpop.i64(i64 %x6)
-  %t6 = trunc i64 %p6 to i32
-  %s6 = insertelement <8 x i32> %s5, i32 %t6, i32 6
-  %x7 = extractelement <8 x i64> %v, i32 7
-  %p7 = call i64 @llvm.ctpop.i64(i64 %x7)
-  %t7 = trunc i64 %p7 to i32
-  %s7 = insertelement <8 x i32> %s6, i32 %t7, i32 7
+  forloop(lane, 1, 7, `
+  %x`'lane = extractelement <8 x i64> %v, i32 lane
+  %p`'lane = call i64 @llvm.ctpop.i64(i64 %x`'lane)
+  %t`'lane = trunc i64 %p`'lane to i32
+  %s`'lane = insertelement <8 x i32> %s`'eval(lane-1), i32 %t`'lane, i32 lane
+')
   %smasked = select <8 x i1> %active, <8 x i32> %s7, <8 x i32> zeroinitializer
   ret <8 x i32> %smasked
 
@@ -1121,6 +1093,7 @@ declare <32 x i8> @llvm.ctpop.v32i8(<32 x i8>)
 declare <16 x i16> @llvm.x86.avx2.pmadd.ub.sw(<32 x i8>, <32 x i8>)
 declare <8 x i32> @llvm.x86.avx2.pmadd.wd(<16 x i16>, <16 x i16>)
 
+;; Sum each group of four byte counts with two multiply-adds whose weights are all one.
 define <8 x i32> @__popcnt_int32_varying(<8 x i32> %value, <8 x i32> %mask) nounwind readnone alwaysinline {
 entry:
   %known = call i1 @llvm.is.constant.v8i32(<8 x i32> %mask)
@@ -1134,35 +1107,19 @@ scalar:
   %x0 = extractelement <8 x i32> %value, i32 0
   %c0 = call i32 @llvm.ctpop.i32(i32 %x0)
   %r0 = insertelement <8 x i32> poison, i32 %c0, i32 0
-  %x1 = extractelement <8 x i32> %value, i32 1
-  %c1 = call i32 @llvm.ctpop.i32(i32 %x1)
-  %r1 = insertelement <8 x i32> %r0, i32 %c1, i32 1
-  %x2 = extractelement <8 x i32> %value, i32 2
-  %c2 = call i32 @llvm.ctpop.i32(i32 %x2)
-  %r2 = insertelement <8 x i32> %r1, i32 %c2, i32 2
-  %x3 = extractelement <8 x i32> %value, i32 3
-  %c3 = call i32 @llvm.ctpop.i32(i32 %x3)
-  %r3 = insertelement <8 x i32> %r2, i32 %c3, i32 3
-  %x4 = extractelement <8 x i32> %value, i32 4
-  %c4 = call i32 @llvm.ctpop.i32(i32 %x4)
-  %r4 = insertelement <8 x i32> %r3, i32 %c4, i32 4
-  %x5 = extractelement <8 x i32> %value, i32 5
-  %c5 = call i32 @llvm.ctpop.i32(i32 %x5)
-  %r5 = insertelement <8 x i32> %r4, i32 %c5, i32 5
-  %x6 = extractelement <8 x i32> %value, i32 6
-  %c6 = call i32 @llvm.ctpop.i32(i32 %x6)
-  %r6 = insertelement <8 x i32> %r5, i32 %c6, i32 6
-  %x7 = extractelement <8 x i32> %value, i32 7
-  %c7 = call i32 @llvm.ctpop.i32(i32 %x7)
-  %r7 = insertelement <8 x i32> %r6, i32 %c7, i32 7
+  forloop(lane, 1, 7, `
+  %x`'lane = extractelement <8 x i32> %value, i32 lane
+  %c`'lane = call i32 @llvm.ctpop.i32(i32 %x`'lane)
+  %r`'lane = insertelement <8 x i32> %r`'eval(lane-1), i32 %c`'lane, i32 lane
+')
   %r = select <8 x i1> %active, <8 x i32> %r7, <8 x i32> zeroinitializer
   ret <8 x i32> %r
 
 vector:
   %bytes = bitcast <8 x i32> %value to <32 x i8>
   %counts = call <32 x i8> @llvm.ctpop.v32i8(<32 x i8> %bytes)
-  %pairs = call <16 x i16> @llvm.x86.avx2.pmadd.ub.sw(<32 x i8> %counts, <32 x i8> <i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1>)
-  %total = call <8 x i32> @llvm.x86.avx2.pmadd.wd(<16 x i16> %pairs, <16 x i16> <i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1>)
+  %pairs = call <16 x i16> @llvm.x86.avx2.pmadd.ub.sw(<32 x i8> %counts, <32 x i8> splat (i8 1))
+  %total = call <8 x i32> @llvm.x86.avx2.pmadd.wd(<16 x i16> %pairs, <16 x i16> splat (i16 1))
   %ret = select <8 x i1> %active, <8 x i32> %total, <8 x i32> zeroinitializer
   ret <8 x i32> %ret
 }

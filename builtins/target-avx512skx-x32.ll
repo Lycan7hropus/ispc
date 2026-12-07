@@ -532,6 +532,8 @@ define <WIDTH x i32> @__popcnt_int32_varying(<WIDTH x i32> %0, <WIDTH x MASK> %m
   ret <WIDTH x i32> %masked
 }
 
+;; A known full mask uses direct truncation. For other masks, pack the low halves
+;; of the i64 counts with a two-source permute before zeroing inactive lanes.
 define <WIDTH x i32> @__popcnt_int64_varying(<WIDTH x i64> %0, <WIDTH x MASK> %mask) nounwind readnone alwaysinline {
   %mask_const = call i1 @__is_compile_time_constant_mask(<WIDTH x MASK> %mask)
   %mask_i32 = bitcast <32 x i1> %mask to i32
@@ -554,9 +556,14 @@ vperm_pack:
   %b1 = bitcast <8 x i64> %a1 to <16 x i32>
   %b2 = bitcast <8 x i64> %a2 to <16 x i32>
   %b3 = bitcast <8 x i64> %a3 to <16 x i32>
-  %p0 = call <16 x i32> @llvm.x86.avx512.vpermi2var.d.512(<16 x i32> %b0, <16 x i32> <i32 0, i32 2, i32 4, i32 6, i32 8, i32 10, i32 12, i32 14, i32 16, i32 18, i32 20, i32 22, i32 24, i32 26, i32 28, i32 30>, <16 x i32> %b1)
-  %p1 = call <16 x i32> @llvm.x86.avx512.vpermi2var.d.512(<16 x i32> %b2, <16 x i32> <i32 0, i32 2, i32 4, i32 6, i32 8, i32 10, i32 12, i32 14, i32 16, i32 18, i32 20, i32 22, i32 24, i32 26, i32 28, i32 30>, <16 x i32> %b3)
-  %trunc = shufflevector <16 x i32> %p0, <16 x i32> %p1, <32 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15, i32 16, i32 17, i32 18, i32 19, i32 20, i32 21, i32 22, i32 23, i32 24, i32 25, i32 26, i32 27, i32 28, i32 29, i32 30, i32 31>
+  %p0 = call <16 x i32> @llvm.x86.avx512.vpermi2var.d.512(<16 x i32> %b0, <16 x i32> <i32 0, i32 2, i32 4, i32 6, i32 8, i32 10, i32 12, i32 14,
+                                                                                      i32 16, i32 18, i32 20, i32 22, i32 24, i32 26, i32 28, i32 30>, <16 x i32> %b1)
+  %p1 = call <16 x i32> @llvm.x86.avx512.vpermi2var.d.512(<16 x i32> %b2, <16 x i32> <i32 0, i32 2, i32 4, i32 6, i32 8, i32 10, i32 12, i32 14,
+                                                                                      i32 16, i32 18, i32 20, i32 22, i32 24, i32 26, i32 28, i32 30>, <16 x i32> %b3)
+  %trunc = shufflevector <16 x i32> %p0, <16 x i32> %p1, <32 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7,
+                                                                     i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15,
+                                                                     i32 16, i32 17, i32 18, i32 19, i32 20, i32 21, i32 22, i32 23,
+                                                                     i32 24, i32 25, i32 26, i32 27, i32 28, i32 29, i32 30, i32 31>
   %masked = select <WIDTH x i1> %mask, <WIDTH x i32> %trunc, <WIDTH x i32> zeroinitializer
   ret <WIDTH x i32> %masked
 }

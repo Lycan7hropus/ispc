@@ -42,7 +42,9 @@ define <WIDTH x i32> @__popcnt_int32_varying(<WIDTH x i32> %0, <WIDTH x MASK> %m
   ret <WIDTH x i32> %masked
 }
 
-define <WIDTH x i32> @__popcnt_int64_varying(<WIDTH x i64> %0, <WIDTH x MASK> %mask)  nounwind readnone alwaysinline {
+;; A known full mask uses direct narrowing from i64 to i32.
+;; Other masks use explicit packing before zeroing inactive lanes.
+define <WIDTH x i32> @__popcnt_int64_varying(<WIDTH x i64> %0, <WIDTH x MASK> %mask) nounwind readnone alwaysinline {
   %is_const = call i1 @llvm.is.constant.v8i1(<8 x i1> %mask)
   %mask_i8 = bitcast <8 x i1> %mask to i8
   %is_all_ones = icmp eq i8 %mask_i8, -1
@@ -59,7 +61,7 @@ masked_pack:
   %hi = shufflevector <8 x i64> %0, <8 x i64> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>
   %lo_cnt = call <4 x i64> @llvm.ctpop.v4i64(<4 x i64> %lo)
   %hi_cnt = call <4 x i64> @llvm.ctpop.v4i64(<4 x i64> %hi)
-  %hi_shl = shl <4 x i64> %hi_cnt, <i64 32, i64 32, i64 32, i64 32>
+  %hi_shl = shl <4 x i64> %hi_cnt, splat (i64 32)
   %merged64 = or <4 x i64> %lo_cnt, %hi_shl
   %merged32 = bitcast <4 x i64> %merged64 to <8 x i32>
   %packed = shufflevector <8 x i32> %merged32, <8 x i32> poison, <8 x i32> <i32 0, i32 2, i32 4, i32 6, i32 1, i32 3, i32 5, i32 7>

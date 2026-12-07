@@ -1178,6 +1178,7 @@ define <16 x double> @__rsqrt_varying_double(<16 x double> %v) nounwind readonly
 declare i32 @llvm.ctpop.i32(i32) nounwind readnone
 declare <64 x i8> @llvm.x86.avx512.pshuf.b.512(<64 x i8>, <64 x i8>) nounwind readnone
 
+;; For full and runtime masks, count bytes and sum four byte counts within each i32 lane.
 define <WIDTH x i32> @__popcnt_int32_varying(<WIDTH x i32> %v, <WIDTH x MASK> %mask) nounwind readnone alwaysinline {
 entry:
   %known = call i1 @__is_compile_time_constant_mask(<WIDTH x MASK> %mask)
@@ -1190,82 +1191,43 @@ scalar:
   %x0 = extractelement <16 x i32> %v, i32 0
   %c0 = call i32 @llvm.ctpop.i32(i32 %x0)
   %s0 = insertelement <16 x i32> poison, i32 %c0, i32 0
-  %x1 = extractelement <16 x i32> %v, i32 1
-  %c1 = call i32 @llvm.ctpop.i32(i32 %x1)
-  %s1 = insertelement <16 x i32> %s0, i32 %c1, i32 1
-  %x2 = extractelement <16 x i32> %v, i32 2
-  %c2 = call i32 @llvm.ctpop.i32(i32 %x2)
-  %s2 = insertelement <16 x i32> %s1, i32 %c2, i32 2
-  %x3 = extractelement <16 x i32> %v, i32 3
-  %c3 = call i32 @llvm.ctpop.i32(i32 %x3)
-  %s3 = insertelement <16 x i32> %s2, i32 %c3, i32 3
-  %x4 = extractelement <16 x i32> %v, i32 4
-  %c4 = call i32 @llvm.ctpop.i32(i32 %x4)
-  %s4 = insertelement <16 x i32> %s3, i32 %c4, i32 4
-  %x5 = extractelement <16 x i32> %v, i32 5
-  %c5 = call i32 @llvm.ctpop.i32(i32 %x5)
-  %s5 = insertelement <16 x i32> %s4, i32 %c5, i32 5
-  %x6 = extractelement <16 x i32> %v, i32 6
-  %c6 = call i32 @llvm.ctpop.i32(i32 %x6)
-  %s6 = insertelement <16 x i32> %s5, i32 %c6, i32 6
-  %x7 = extractelement <16 x i32> %v, i32 7
-  %c7 = call i32 @llvm.ctpop.i32(i32 %x7)
-  %s7 = insertelement <16 x i32> %s6, i32 %c7, i32 7
-  %x8 = extractelement <16 x i32> %v, i32 8
-  %c8 = call i32 @llvm.ctpop.i32(i32 %x8)
-  %s8 = insertelement <16 x i32> %s7, i32 %c8, i32 8
-  %x9 = extractelement <16 x i32> %v, i32 9
-  %c9 = call i32 @llvm.ctpop.i32(i32 %x9)
-  %s9 = insertelement <16 x i32> %s8, i32 %c9, i32 9
-  %x10 = extractelement <16 x i32> %v, i32 10
-  %c10 = call i32 @llvm.ctpop.i32(i32 %x10)
-  %s10 = insertelement <16 x i32> %s9, i32 %c10, i32 10
-  %x11 = extractelement <16 x i32> %v, i32 11
-  %c11 = call i32 @llvm.ctpop.i32(i32 %x11)
-  %s11 = insertelement <16 x i32> %s10, i32 %c11, i32 11
-  %x12 = extractelement <16 x i32> %v, i32 12
-  %c12 = call i32 @llvm.ctpop.i32(i32 %x12)
-  %s12 = insertelement <16 x i32> %s11, i32 %c12, i32 12
-  %x13 = extractelement <16 x i32> %v, i32 13
-  %c13 = call i32 @llvm.ctpop.i32(i32 %x13)
-  %s13 = insertelement <16 x i32> %s12, i32 %c13, i32 13
-  %x14 = extractelement <16 x i32> %v, i32 14
-  %c14 = call i32 @llvm.ctpop.i32(i32 %x14)
-  %s14 = insertelement <16 x i32> %s13, i32 %c14, i32 14
-  %x15 = extractelement <16 x i32> %v, i32 15
-  %c15 = call i32 @llvm.ctpop.i32(i32 %x15)
-  %s15 = insertelement <16 x i32> %s14, i32 %c15, i32 15
+  forloop(lane, 1, 15, `
+  %x`'lane = extractelement <16 x i32> %v, i32 lane
+  %c`'lane = call i32 @llvm.ctpop.i32(i32 %x`'lane)
+  %s`'lane = insertelement <16 x i32> %s`'eval(lane-1), i32 %c`'lane, i32 lane
+')
   %s = select <16 x i1> %mask, <16 x i32> %s15, <16 x i32> zeroinitializer
   ret <16 x i32> %s
 
 vector:
-  %lo_mask = bitcast <16 x i32> <i32 252645135, i32 252645135, i32 252645135, i32 252645135, i32 252645135, i32 252645135, i32 252645135, i32 252645135, i32 252645135, i32 252645135, i32 252645135, i32 252645135, i32 252645135, i32 252645135, i32 252645135, i32 252645135> to <64 x i8>
+  %lo_mask = bitcast <16 x i32> splat (i32 252645135) to <64 x i8>
   %vb = bitcast <16 x i32> %v to <64 x i8>
   %lo = and <64 x i8> %vb, %lo_mask
-  %v_shr = lshr <16 x i32> %v, <i32 4, i32 4, i32 4, i32 4, i32 4, i32 4, i32 4, i32 4, i32 4, i32 4, i32 4, i32 4, i32 4, i32 4, i32 4, i32 4>
+  %v_shr = lshr <16 x i32> %v, splat (i32 4)
   %v_shr_b = bitcast <16 x i32> %v_shr to <64 x i8>
   %hi = and <64 x i8> %v_shr_b, %lo_mask
-  %lut = bitcast <16 x i32> <i32 33620224, i32 50463233, i32 50463233, i32 67306242, i32 33620224, i32 50463233, i32 50463233, i32 67306242, i32 33620224, i32 50463233, i32 50463233, i32 67306242, i32 33620224, i32 50463233, i32 50463233, i32 67306242> to <64 x i8>
+  %lut = bitcast <16 x i32> <i32 33620224, i32 50463233, i32 50463233, i32 67306242, i32 33620224, i32 50463233, i32 50463233, i32 67306242,
+                             i32 33620224, i32 50463233, i32 50463233, i32 67306242, i32 33620224, i32 50463233, i32 50463233, i32 67306242> to <64 x i8>
   %c_lo = call <64 x i8> @llvm.x86.avx512.pshuf.b.512(<64 x i8> %lut, <64 x i8> %lo)
   %c_hi = call <64 x i8> @llvm.x86.avx512.pshuf.b.512(<64 x i8> %lut, <64 x i8> %hi)
   %sum_b = add <64 x i8> %c_lo, %c_hi
   %sum_w = bitcast <64 x i8> %sum_b to <32 x i16>
-  %shr8 = lshr <32 x i16> %sum_w, <i16 8, i16 8, i16 8, i16 8, i16 8, i16 8, i16 8, i16 8, i16 8, i16 8, i16 8, i16 8, i16 8, i16 8, i16 8, i16 8, i16 8, i16 8, i16 8, i16 8, i16 8, i16 8, i16 8, i16 8, i16 8, i16 8, i16 8, i16 8, i16 8, i16 8, i16 8, i16 8>
+  %shr8 = lshr <32 x i16> %sum_w, splat (i16 8)
   %shr8_b = bitcast <32 x i16> %shr8 to <64 x i8>
   %sum2_b = add <64 x i8> %sum_b, %shr8_b
   %sum2_d = bitcast <64 x i8> %sum2_b to <16 x i32>
-  %shr16 = lshr <16 x i32> %sum2_d, <i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16>
+  %shr16 = lshr <16 x i32> %sum2_d, splat (i32 16)
   %shr16_b = bitcast <16 x i32> %shr16 to <64 x i8>
   %sum4_b = add <64 x i8> %sum2_b, %shr16_b
   %sum4_d = bitcast <64 x i8> %sum4_b to <16 x i32>
-  %counts = and <16 x i32> %sum4_d, <i32 63, i32 63, i32 63, i32 63, i32 63, i32 63, i32 63, i32 63, i32 63, i32 63, i32 63, i32 63, i32 63, i32 63, i32 63, i32 63>
+  %counts = and <16 x i32> %sum4_d, splat (i32 63)
   %masked = select <16 x i1> %mask, <16 x i32> %counts, <16 x i32> zeroinitializer
   ret <16 x i32> %masked
 }
 
-;; Varying POPCNT uses the same vector intrinsic as wider SKX targets.
 declare <WIDTH x i64> @llvm.ctpop.TYPE_SUFFIX(i64)(<WIDTH x i64>) nounwind readnone
 
+;; Count i64 lanes with vector ctpop, narrow to i32, and zero inactive lanes.
 define <WIDTH x i32> @__popcnt_int64_varying(<WIDTH x i64> %0, <WIDTH x MASK> %mask) nounwind readnone alwaysinline {
   %call = call <WIDTH x i64> @llvm.ctpop.TYPE_SUFFIX(i64)(<WIDTH x i64> %0)
   %trunc = trunc <WIDTH x i64> %call to <WIDTH x i32>

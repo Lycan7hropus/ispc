@@ -658,19 +658,23 @@ declare i64 @llvm.ctpop.i64(i64) nounwind readnone
 declare <16 x i8> @llvm.x86.ssse3.pshuf.b.128(<16 x i8>, <16 x i8>) nounwind readnone
 declare <2 x i64> @llvm.x86.sse2.psad.bw(<16 x i8>, <16 x i8>) nounwind readnone
 
+;; Look up both nibbles of each byte with PSHUFB. PSADBW sums eight byte counts per i64 lane.
 define internal <2 x i64> @__popcnt_i64x2_xmm(<2 x i64> %v) nounwind readnone alwaysinline {
   %v_bytes = bitcast <2 x i64> %v to <16 x i8>
-  %lo_nib = and <16 x i8> %v_bytes, <i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15>
-  %v_shr = lshr <2 x i64> %v, <i64 4, i64 4>
+  %lo_nib = and <16 x i8> %v_bytes, splat (i8 15)
+  %v_shr = lshr <2 x i64> %v, splat (i64 4)
   %v_shr_bytes = bitcast <2 x i64> %v_shr to <16 x i8>
-  %hi_nib = and <16 x i8> %v_shr_bytes, <i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15>
-  %cnt_lo = call <16 x i8> @llvm.x86.ssse3.pshuf.b.128(<16 x i8> <i8 0, i8 1, i8 1, i8 2, i8 1, i8 2, i8 2, i8 3, i8 1, i8 2, i8 2, i8 3, i8 2, i8 3, i8 3, i8 4>, <16 x i8> %lo_nib)
-  %cnt_hi = call <16 x i8> @llvm.x86.ssse3.pshuf.b.128(<16 x i8> <i8 0, i8 1, i8 1, i8 2, i8 1, i8 2, i8 2, i8 3, i8 1, i8 2, i8 2, i8 3, i8 2, i8 3, i8 3, i8 4>, <16 x i8> %hi_nib)
+  %hi_nib = and <16 x i8> %v_shr_bytes, splat (i8 15)
+  %cnt_lo = call <16 x i8> @llvm.x86.ssse3.pshuf.b.128(<16 x i8> <i8 0, i8 1, i8 1, i8 2, i8 1, i8 2, i8 2, i8 3,
+                                                                  i8 1, i8 2, i8 2, i8 3, i8 2, i8 3, i8 3, i8 4>, <16 x i8> %lo_nib)
+  %cnt_hi = call <16 x i8> @llvm.x86.ssse3.pshuf.b.128(<16 x i8> <i8 0, i8 1, i8 1, i8 2, i8 1, i8 2, i8 2, i8 3,
+                                                                  i8 1, i8 2, i8 2, i8 3, i8 2, i8 3, i8 3, i8 4>, <16 x i8> %hi_nib)
   %cnt_bytes = add <16 x i8> %cnt_lo, %cnt_hi
   %sum = call <2 x i64> @llvm.x86.sse2.psad.bw(<16 x i8> %cnt_bytes, <16 x i8> zeroinitializer)
   ret <2 x i64> %sum
 }
 
+;; Use per-lane counts for a known partial mask so LLVM can remove inactive lane work.
 define <WIDTH x i32> @__popcnt_int64_varying(<WIDTH x i64> %0, <WIDTH x MASK> %mask) nounwind readnone alwaysinline {
 entry:
   %is_const = call i1 @llvm.is.constant.v16i32(<16 x i32> %mask)
@@ -685,66 +689,12 @@ scalar:
   %c0 = call i64 @llvm.ctpop.i64(i64 %s0)
   %t0 = trunc i64 %c0 to i32
   %r0 = insertelement <16 x i32> poison, i32 %t0, i32 0
-  %s1 = extractelement <16 x i64> %0, i32 1
-  %c1 = call i64 @llvm.ctpop.i64(i64 %s1)
-  %t1 = trunc i64 %c1 to i32
-  %r1 = insertelement <16 x i32> %r0, i32 %t1, i32 1
-  %s2 = extractelement <16 x i64> %0, i32 2
-  %c2 = call i64 @llvm.ctpop.i64(i64 %s2)
-  %t2 = trunc i64 %c2 to i32
-  %r2 = insertelement <16 x i32> %r1, i32 %t2, i32 2
-  %s3 = extractelement <16 x i64> %0, i32 3
-  %c3 = call i64 @llvm.ctpop.i64(i64 %s3)
-  %t3 = trunc i64 %c3 to i32
-  %r3 = insertelement <16 x i32> %r2, i32 %t3, i32 3
-  %s4 = extractelement <16 x i64> %0, i32 4
-  %c4 = call i64 @llvm.ctpop.i64(i64 %s4)
-  %t4 = trunc i64 %c4 to i32
-  %r4 = insertelement <16 x i32> %r3, i32 %t4, i32 4
-  %s5 = extractelement <16 x i64> %0, i32 5
-  %c5 = call i64 @llvm.ctpop.i64(i64 %s5)
-  %t5 = trunc i64 %c5 to i32
-  %r5 = insertelement <16 x i32> %r4, i32 %t5, i32 5
-  %s6 = extractelement <16 x i64> %0, i32 6
-  %c6 = call i64 @llvm.ctpop.i64(i64 %s6)
-  %t6 = trunc i64 %c6 to i32
-  %r6 = insertelement <16 x i32> %r5, i32 %t6, i32 6
-  %s7 = extractelement <16 x i64> %0, i32 7
-  %c7 = call i64 @llvm.ctpop.i64(i64 %s7)
-  %t7 = trunc i64 %c7 to i32
-  %r7 = insertelement <16 x i32> %r6, i32 %t7, i32 7
-  %s8 = extractelement <16 x i64> %0, i32 8
-  %c8 = call i64 @llvm.ctpop.i64(i64 %s8)
-  %t8 = trunc i64 %c8 to i32
-  %r8 = insertelement <16 x i32> %r7, i32 %t8, i32 8
-  %s9 = extractelement <16 x i64> %0, i32 9
-  %c9 = call i64 @llvm.ctpop.i64(i64 %s9)
-  %t9 = trunc i64 %c9 to i32
-  %r9 = insertelement <16 x i32> %r8, i32 %t9, i32 9
-  %s10 = extractelement <16 x i64> %0, i32 10
-  %c10 = call i64 @llvm.ctpop.i64(i64 %s10)
-  %t10 = trunc i64 %c10 to i32
-  %r10 = insertelement <16 x i32> %r9, i32 %t10, i32 10
-  %s11 = extractelement <16 x i64> %0, i32 11
-  %c11 = call i64 @llvm.ctpop.i64(i64 %s11)
-  %t11 = trunc i64 %c11 to i32
-  %r11 = insertelement <16 x i32> %r10, i32 %t11, i32 11
-  %s12 = extractelement <16 x i64> %0, i32 12
-  %c12 = call i64 @llvm.ctpop.i64(i64 %s12)
-  %t12 = trunc i64 %c12 to i32
-  %r12 = insertelement <16 x i32> %r11, i32 %t12, i32 12
-  %s13 = extractelement <16 x i64> %0, i32 13
-  %c13 = call i64 @llvm.ctpop.i64(i64 %s13)
-  %t13 = trunc i64 %c13 to i32
-  %r13 = insertelement <16 x i32> %r12, i32 %t13, i32 13
-  %s14 = extractelement <16 x i64> %0, i32 14
-  %c14 = call i64 @llvm.ctpop.i64(i64 %s14)
-  %t14 = trunc i64 %c14 to i32
-  %r14 = insertelement <16 x i32> %r13, i32 %t14, i32 14
-  %s15 = extractelement <16 x i64> %0, i32 15
-  %c15 = call i64 @llvm.ctpop.i64(i64 %s15)
-  %t15 = trunc i64 %c15 to i32
-  %r15 = insertelement <16 x i32> %r14, i32 %t15, i32 15
+  forloop(lane, 1, 15, `
+  %s`'lane = extractelement <16 x i64> %0, i32 lane
+  %c`'lane = call i64 @llvm.ctpop.i64(i64 %s`'lane)
+  %t`'lane = trunc i64 %c`'lane to i32
+  %r`'lane = insertelement <16 x i32> %r`'eval(lane-1), i32 %t`'lane, i32 lane
+')
   %scalar_masked = select <16 x i1> %mask_as_i1, <16 x i32> %r15, <16 x i32> zeroinitializer
   ret <16 x i32> %scalar_masked
 
@@ -783,7 +733,8 @@ simd:
 
   %h0 = shufflevector <4 x i32> %q0, <4 x i32> %q1, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
   %h1 = shufflevector <4 x i32> %q2, <4 x i32> %q3, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
-  %res = shufflevector <8 x i32> %h0, <8 x i32> %h1, <16 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>
+  %res = shufflevector <8 x i32> %h0, <8 x i32> %h1, <16 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7,
+                                                                 i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>
   %simd_masked = select <16 x i1> %mask_as_i1, <16 x i32> %res, <16 x i32> zeroinitializer
   ret <16 x i32> %simd_masked
 }

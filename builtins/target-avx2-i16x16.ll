@@ -515,6 +515,7 @@ define(`popcnt_int64_lane', `
   %ps$1 = select i1 %pm$1, i32 %pt$1, i32 0
   %pi$1 = insertelement <WIDTH x i32> $2, i32 %ps$1, i32 $1')
 
+;; Use per-lane counts when a constant mask enables at most eight lanes. Otherwise count the vector.
 define <WIDTH x i32> @__popcnt_int64_varying(<WIDTH x i64> %v, <WIDTH x MASK> %mask) nounwind readnone alwaysinline {
   %m1 = trunc <WIDTH x MASK> %mask to <WIDTH x i1>
   %bits = bitcast <WIDTH x i1> %m1 to i16
@@ -526,21 +527,8 @@ define <WIDTH x i32> @__popcnt_int64_varying(<WIDTH x i64> %v, <WIDTH x MASK> %m
   %vt = trunc <WIDTH x i64> %vc to <WIDTH x i32>
   %vec = select <WIDTH x i1> %m1, <WIDTH x i32> %vt, <WIDTH x i32> zeroinitializer
   popcnt_int64_lane(0, zeroinitializer)
-  popcnt_int64_lane(1, %pi0)
-  popcnt_int64_lane(2, %pi1)
-  popcnt_int64_lane(3, %pi2)
-  popcnt_int64_lane(4, %pi3)
-  popcnt_int64_lane(5, %pi4)
-  popcnt_int64_lane(6, %pi5)
-  popcnt_int64_lane(7, %pi6)
-  popcnt_int64_lane(8, %pi7)
-  popcnt_int64_lane(9, %pi8)
-  popcnt_int64_lane(10, %pi9)
-  popcnt_int64_lane(11, %pi10)
-  popcnt_int64_lane(12, %pi11)
-  popcnt_int64_lane(13, %pi12)
-  popcnt_int64_lane(14, %pi13)
-  popcnt_int64_lane(15, %pi14)
+  forloop(lane, 1, 15, `popcnt_int64_lane(lane, %pi`'eval(lane-1))
+')
   %res = select i1 %use_scalar, <WIDTH x i32> %pi15, <WIDTH x i32> %vec
   ret <WIDTH x i32> %res
 }
@@ -778,6 +766,7 @@ declare i32 @llvm.ctpop.i32(i32) nounwind readnone
 declare <64 x i8> @llvm.ctpop.v64i8(<64 x i8>) nounwind readnone
 declare <WIDTH x i32> @llvm.ctpop.TYPE_SUFFIX(i32)(<WIDTH x i32>) nounwind readnone
 
+;; For full or runtime masks, count bytes and sum each group of four with shifts and adds.
 define <WIDTH x i32> @__popcnt_int32_varying(<WIDTH x i32> %0, <WIDTH x MASK> %mask) nounwind readnone alwaysinline {
   %is_const = call i1 @llvm.is.constant.v16i16(<WIDTH x MASK> %mask)
   %mask_as_i1 = trunc <WIDTH x MASK> %mask to <WIDTH x i1>
@@ -790,51 +779,11 @@ scalar:
   %e0 = extractelement <16 x i32> %0, i32 0
   %c0 = call i32 @llvm.ctpop.i32(i32 %e0)
   %r0 = insertelement <16 x i32> poison, i32 %c0, i32 0
-  %e1 = extractelement <16 x i32> %0, i32 1
-  %c1 = call i32 @llvm.ctpop.i32(i32 %e1)
-  %r1 = insertelement <16 x i32> %r0, i32 %c1, i32 1
-  %e2 = extractelement <16 x i32> %0, i32 2
-  %c2 = call i32 @llvm.ctpop.i32(i32 %e2)
-  %r2 = insertelement <16 x i32> %r1, i32 %c2, i32 2
-  %e3 = extractelement <16 x i32> %0, i32 3
-  %c3 = call i32 @llvm.ctpop.i32(i32 %e3)
-  %r3 = insertelement <16 x i32> %r2, i32 %c3, i32 3
-  %e4 = extractelement <16 x i32> %0, i32 4
-  %c4 = call i32 @llvm.ctpop.i32(i32 %e4)
-  %r4 = insertelement <16 x i32> %r3, i32 %c4, i32 4
-  %e5 = extractelement <16 x i32> %0, i32 5
-  %c5 = call i32 @llvm.ctpop.i32(i32 %e5)
-  %r5 = insertelement <16 x i32> %r4, i32 %c5, i32 5
-  %e6 = extractelement <16 x i32> %0, i32 6
-  %c6 = call i32 @llvm.ctpop.i32(i32 %e6)
-  %r6 = insertelement <16 x i32> %r5, i32 %c6, i32 6
-  %e7 = extractelement <16 x i32> %0, i32 7
-  %c7 = call i32 @llvm.ctpop.i32(i32 %e7)
-  %r7 = insertelement <16 x i32> %r6, i32 %c7, i32 7
-  %e8 = extractelement <16 x i32> %0, i32 8
-  %c8 = call i32 @llvm.ctpop.i32(i32 %e8)
-  %r8 = insertelement <16 x i32> %r7, i32 %c8, i32 8
-  %e9 = extractelement <16 x i32> %0, i32 9
-  %c9 = call i32 @llvm.ctpop.i32(i32 %e9)
-  %r9 = insertelement <16 x i32> %r8, i32 %c9, i32 9
-  %e10 = extractelement <16 x i32> %0, i32 10
-  %c10 = call i32 @llvm.ctpop.i32(i32 %e10)
-  %r10 = insertelement <16 x i32> %r9, i32 %c10, i32 10
-  %e11 = extractelement <16 x i32> %0, i32 11
-  %c11 = call i32 @llvm.ctpop.i32(i32 %e11)
-  %r11 = insertelement <16 x i32> %r10, i32 %c11, i32 11
-  %e12 = extractelement <16 x i32> %0, i32 12
-  %c12 = call i32 @llvm.ctpop.i32(i32 %e12)
-  %r12 = insertelement <16 x i32> %r11, i32 %c12, i32 12
-  %e13 = extractelement <16 x i32> %0, i32 13
-  %c13 = call i32 @llvm.ctpop.i32(i32 %e13)
-  %r13 = insertelement <16 x i32> %r12, i32 %c13, i32 13
-  %e14 = extractelement <16 x i32> %0, i32 14
-  %c14 = call i32 @llvm.ctpop.i32(i32 %e14)
-  %r14 = insertelement <16 x i32> %r13, i32 %c14, i32 14
-  %e15 = extractelement <16 x i32> %0, i32 15
-  %c15 = call i32 @llvm.ctpop.i32(i32 %e15)
-  %r15 = insertelement <16 x i32> %r14, i32 %c15, i32 15
+  forloop(lane, 1, 15, `
+  %e`'lane = extractelement <16 x i32> %0, i32 lane
+  %c`'lane = call i32 @llvm.ctpop.i32(i32 %e`'lane)
+  %r`'lane = insertelement <16 x i32> %r`'eval(lane-1), i32 %c`'lane, i32 lane
+')
   %smasked = select <WIDTH x i1> %mask_as_i1, <WIDTH x i32> %r15, <WIDTH x i32> zeroinitializer
   ret <WIDTH x i32> %smasked
 
@@ -842,9 +791,9 @@ vector:
   %bytes = bitcast <WIDTH x i32> %0 to <64 x i8>
   %bcnt = call <64 x i8> @llvm.ctpop.v64i8(<64 x i8> %bytes)
   %cnt = bitcast <64 x i8> %bcnt to <WIDTH x i32>
-  %sh8 = lshr <WIDTH x i32> %cnt, <i32 8, i32 8, i32 8, i32 8, i32 8, i32 8, i32 8, i32 8, i32 8, i32 8, i32 8, i32 8, i32 8, i32 8, i32 8, i32 8>
+  %sh8 = lshr <WIDTH x i32> %cnt, splat (i32 8)
   %sum2 = add <WIDTH x i32> %cnt, %sh8
-  %sh16 = lshr <WIDTH x i32> %sum2, <i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16>
+  %sh16 = lshr <WIDTH x i32> %sum2, splat (i32 16)
   %sum4 = add <WIDTH x i32> %sum2, %sh16
   %count = and <WIDTH x i32> %sum4, const_vector(i32, 255)
   %vmasked = select <WIDTH x i1> %mask_as_i1, <WIDTH x i32> %count, <WIDTH x i32> zeroinitializer
