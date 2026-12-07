@@ -1163,7 +1163,7 @@ declare <8 x i32> @llvm.x86.avx2.pmadd.wd(<16 x i16>, <16 x i16>) nounwind readn
 
 ;; Count the set bits in eight 32-bit lanes. VPSHUFB looks up the count for
 ;; each four-bit half of a byte. See Fig. 10 in Mula, Kurz, and Lemire,
-;; Faster Population Counts Using AVX2 Instructions, https://arxiv.org/abs/1611.07612.
+;; Faster Population Counts Using AVX2 Instructions (https://arxiv.org/html/1611.07612v9#S3.F10).
 ;;
 ;; Add the two counts for each byte. With weights of one, VPMADDUBSW adds
 ;; adjacent byte counts and VPMADDWD adds the pairs. The result is one count

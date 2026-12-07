@@ -1020,7 +1020,7 @@ done:                                             ; preds = %loop
 ;; Look up 4 + popcount(low) and 4 - popcount(high) for each byte.
 ;; VPSADBW takes the absolute difference and sums eight bytes per i64.
 ;; The offsets cancel, so no separate byte addition is needed.
-;; See Lemire et al., https://arxiv.org/abs/1709.07821, Fig. 2.
+;; Lemire et al., Fig. 2 (https://arxiv.org/html/1709.07821v6#S4.F2).
 declare <32 x i8> @llvm.x86.avx2.pshuf.b(<32 x i8>, <32 x i8>) nounwind readnone
 declare <4 x i64> @llvm.x86.avx2.psad.bw(<32 x i8>, <32 x i8>) nounwind readnone
 

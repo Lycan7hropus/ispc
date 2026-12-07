@@ -1179,7 +1179,7 @@ declare <64 x i8> @llvm.x86.avx512.pshuf.b.512(<64 x i8>, <64 x i8>) nounwind re
 
 ;; VPSHUFB looks up the bit count of each four-bit half of a byte. Add the
 ;; two counts per byte, then sum four byte counts per i32 with shifts and adds.
-;; See Mula, Kurz, and Lemire, https://arxiv.org/abs/1611.07612, Figs. 9-10.
+;; Mula, Kurz, and Lemire, Fig. 10 (https://arxiv.org/html/1611.07612v9#S3.F10).
 ;; Use scalar popcount if the compiler knows the mask is partial.
 define <WIDTH x i32> @__popcnt_int32_varying(<WIDTH x i32> %v, <WIDTH x MASK> %mask) nounwind readnone alwaysinline {
 entry:

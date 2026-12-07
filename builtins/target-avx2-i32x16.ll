@@ -602,7 +602,7 @@ declare <32 x i8> @llvm.x86.avx2.pshuf.b(<32 x i8>, <32 x i8>) nounwind readnone
 
 ;; Use VPSHUFB to look up the bit count of each nibble (four bits).
 ;; Add the two counts per byte, then sum four byte counts per i32.
-;; See Mula, Kurz, and Lemire, https://arxiv.org/abs/1611.07612, Figs. 9-10.
+;; Mula, Kurz, and Lemire, Fig. 10 (https://arxiv.org/html/1611.07612v9#S3.F10).
 define internal <8 x i32> @__popcnt_int32_v8(<8 x i32> %v) nounwind readnone alwaysinline {
   %v_bytes = bitcast <8 x i32> %v to <32 x i8>
   %lo = and <32 x i8> %v_bytes, splat (i8 15)
@@ -684,7 +684,7 @@ declare <4 x i64> @llvm.x86.avx2.psad.bw(<32 x i8>, <32 x i8>) nounwind readnone
 ;; Look up 4 + popcount(low) and 4 - popcount(high) for each byte.
 ;; VPSADBW takes the absolute difference and sums eight bytes per i64.
 ;; The offsets cancel, so no separate byte addition is needed.
-;; See Lemire et al., https://arxiv.org/abs/1709.07821, Fig. 2.
+;; Lemire et al., Fig. 2 (https://arxiv.org/html/1709.07821v6#S4.F2).
 define internal <4 x i64> @__popcnt_int64_v4_sad(<4 x i64> %v) nounwind readnone alwaysinline {
   %v_bytes = bitcast <4 x i64> %v to <32 x i8>
   %lo = and <32 x i8> %v_bytes, splat (i8 15)

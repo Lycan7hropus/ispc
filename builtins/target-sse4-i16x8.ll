@@ -436,7 +436,7 @@ declare <2 x i64> @llvm.x86.sse2.psad.bw(<16 x i8>, <16 x i8>) nounwind readnone
 
 ;; PSHUFB looks up the bit count of each four-bit half of a byte.
 ;; Add the two counts, then use PSADBW to sum eight bytes per i64.
-;; See Mula, Kurz, and Lemire, https://arxiv.org/abs/1611.07612, Figs. 9-10.
+;; Mula, Kurz, and Lemire, Fig. 9 (https://arxiv.org/html/1611.07612v9#S2.F9).
 define internal <2 x i64> @__popcnt_v2i64_ssse3(<2 x i64> %x) nounwind readnone alwaysinline {
   %xb = bitcast <2 x i64> %x to <16 x i8>
   %lo = and <16 x i8> %xb, splat (i8 15)
