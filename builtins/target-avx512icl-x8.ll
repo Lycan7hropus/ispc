@@ -42,9 +42,10 @@ define <WIDTH x i32> @__popcnt_int32_varying(<WIDTH x i32> %0, <WIDTH x MASK> %m
   ret <WIDTH x i32> %masked
 }
 
-;; For a known full mask, count all eight lanes and keep the low 32 bits of
-;; each result. Otherwise, count two groups of four, pack the results, and
-;; zero the inactive lanes.
+;; Use LLVM's vector popcount to count the bits in eight i64 lanes.
+;; With a known full mask, keep the low 32 bits of each count. Otherwise,
+;; count two groups of four, interleave their counts, then shuffle them back
+;; to input order before zeroing inactive lanes.
 define <WIDTH x i32> @__popcnt_int64_varying(<WIDTH x i64> %0, <WIDTH x MASK> %mask) nounwind readnone alwaysinline {
   %is_const = call i1 @llvm.is.constant.v8i1(<8 x i1> %mask)
   %mask_i8 = bitcast <8 x i1> %mask to i8

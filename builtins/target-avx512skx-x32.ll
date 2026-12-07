@@ -532,9 +532,9 @@ define <WIDTH x i32> @__popcnt_int32_varying(<WIDTH x i32> %0, <WIDTH x MASK> %m
   ret <WIDTH x i32> %masked
 }
 
-;; For a known full mask, count all lanes and keep the low 32 bits of each
-;; result. Otherwise, use VPERMI2D to pack the counts before zeroing the
-;; inactive lanes.
+;; Count the bits in each i64 lane with LLVM's vector popcount.
+;; With a known full mask, keep the low 32 bits of each count. Otherwise,
+;; use VPERMI2D to gather the low halves, then zero inactive lanes.
 define <WIDTH x i32> @__popcnt_int64_varying(<WIDTH x i64> %0, <WIDTH x MASK> %mask) nounwind readnone alwaysinline {
   %mask_const = call i1 @__is_compile_time_constant_mask(<WIDTH x MASK> %mask)
   %mask_i32 = bitcast <32 x i1> %mask to i32

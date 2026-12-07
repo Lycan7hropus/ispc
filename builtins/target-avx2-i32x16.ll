@@ -631,8 +631,8 @@ define internal <8 x i32> @__popcnt_int32_v8(<8 x i32> %v) nounwind readnone alw
   ret <8 x i32> %res
 }
 
-;; Use scalar counts for a partial mask known at compile time.
-;; This lets LLVM drop the counts for inactive lanes.
+;; Count two groups of eight with the VPSHUFB helper above. If the compiler
+;; knows the mask is partial, use scalar popcount so it can skip inactive lanes.
 define <16 x i32> @__popcnt_int32_varying(<16 x i32> %v, <16 x i32> %mask) nounwind readnone alwaysinline {
 entry:
   %mask_known = call i1 @__is_compile_time_constant_mask(<16 x i32> %mask)
@@ -711,7 +711,7 @@ define internal <4 x i64> @__popcnt_int64_v4_sad(<4 x i64> %v) nounwind readnone
 ;; For a partial mask known at compile time, use scalar popcount unless at
 ;; least four lanes are active and all are even or all are odd. In that case,
 ;; pack that half of the vector before counting. Full and runtime masks use
-;; all lanes.
+;; the VPSADBW helper above on all lanes.
 define <16 x i32> @__popcnt_int64_varying(<16 x i64> %0, <16 x i32> %mask) nounwind readnone alwaysinline {
   %mask_known = call i1 @__is_compile_time_constant_mask(<16 x i32> %mask)
   br i1 %mask_known, label %known_mask, label %dyn_simd

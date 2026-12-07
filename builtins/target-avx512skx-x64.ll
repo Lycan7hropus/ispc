@@ -513,9 +513,10 @@ define <WIDTH x i32> @__popcnt_int32_varying(<WIDTH x i32> %0, <WIDTH x MASK> %m
   ret <WIDTH x i32> %masked
 }
 
-;; If LLVM can prove every odd lane is inactive, use VPERMI2Q to gather the
-;; even lanes before counting. Each 64-bit count has a zero upper half.
-;; Use that half as the result for the neighboring odd lane.
+;; Count the bits in each i64 lane, keep the low 32 bits, and zero inactive lanes.
+;; If LLVM can prove the odd lanes are inactive, gather the even lanes with
+;; VPERMI2Q before counting. Each count fits in 32 bits, so its upper half
+;; supplies the zero for the next odd lane.
 define <WIDTH x i32> @__popcnt_int64_varying(<WIDTH x i64> %0, <WIDTH x MASK> %mask) nounwind readnone alwaysinline {
   %mask_i64 = bitcast <WIDTH x i1> %mask to i64
   %odd_bits = and i64 %mask_i64, -6148914691236517206

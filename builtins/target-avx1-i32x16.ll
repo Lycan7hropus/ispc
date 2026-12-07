@@ -680,8 +680,8 @@ define internal <2 x i64> @__popcnt_i64x2_xmm(<2 x i64> %v) nounwind readnone al
   ret <2 x i64> %sum
 }
 
-;; Use scalar counts for a partial mask known at compile time.
-;; This lets LLVM drop the counts for inactive lanes.
+;; Count two i64 lanes at a time with the PSHUFB helper above. If the compiler
+;; knows the mask is partial, use scalar popcount so it can skip inactive lanes.
 define <WIDTH x i32> @__popcnt_int64_varying(<WIDTH x i64> %0, <WIDTH x MASK> %mask) nounwind readnone alwaysinline {
 entry:
   %is_const = call i1 @llvm.is.constant.v16i32(<16 x i32> %mask)

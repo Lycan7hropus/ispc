@@ -1044,8 +1044,8 @@ define <4 x i64> @__popcnt_int64_x4_lookup(<4 x i64> %v) nounwind readnone alway
   ret <4 x i64> %sum
 }
 
-;; Use scalar counts for a partial mask known at compile time.
-;; This lets LLVM drop the counts for inactive lanes.
+;; Count four i64 lanes at a time with the VPSADBW helper above. If the compiler
+;; knows the mask is partial, use scalar popcount so it can skip inactive lanes.
 declare i64 @llvm.ctpop.i64(i64) nounwind readnone
 
 define <8 x i32> @__popcnt_int64_varying(<8 x i64> %v, <8 x i32> %mask) nounwind readnone alwaysinline {
