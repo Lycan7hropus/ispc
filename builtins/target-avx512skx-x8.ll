@@ -1123,7 +1123,8 @@ declare i1 @llvm.is.constant.i8(i8) nounwind readnone
 declare i32 @llvm.ctpop.i32(i32) nounwind readnone
 declare <WIDTH x i32> @llvm.ctpop.TYPE_SUFFIX(i32)(<WIDTH x i32>) nounwind readnone
 
-;; Use per-lane counts for a known partial mask. Otherwise use vector ctpop.
+;; Use vector popcount unless the compiler knows the mask is partial.
+;; In that case, scalar popcount lets LLVM drop the counts for inactive lanes.
 define <WIDTH x i32> @__popcnt_int32_varying(<WIDTH x i32> %0, <WIDTH x MASK> %mask) nounwind readnone alwaysinline {
 entry:
   %m8 = bitcast <WIDTH x MASK> %mask to i8
@@ -1155,7 +1156,7 @@ vec:
 
 declare <WIDTH x i64> @llvm.ctpop.TYPE_SUFFIX(i64)(<WIDTH x i64>) nounwind readnone
 
-;; Count i64 lanes with vector ctpop, narrow to i32, and zero inactive lanes.
+;; Count the bits in each 64-bit lane, keep the low 32 bits, and zero inactive lanes.
 define <WIDTH x i32> @__popcnt_int64_varying(<WIDTH x i64> %0, <WIDTH x MASK> %mask) nounwind readnone alwaysinline {
   %call = call <WIDTH x i64> @llvm.ctpop.TYPE_SUFFIX(i64)(<WIDTH x i64> %0)
   %trunc = trunc <WIDTH x i64> %call to <WIDTH x i32>

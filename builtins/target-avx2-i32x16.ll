@@ -600,7 +600,9 @@ define <16 x double> @__gather64_double(<16 x i64> %ptrs,
 declare i32 @llvm.ctpop.i32(i32) nounwind readnone
 declare <32 x i8> @llvm.x86.avx2.pshuf.b(<32 x i8>, <32 x i8>) nounwind readnone
 
-;; Look up both nibbles with VPSHUFB, then sum the four byte counts within each i32 lane.
+;; Use VPSHUFB to look up the bit count of each nibble (four bits).
+;; Add the two counts per byte, then sum four byte counts per i32.
+;; See Mula, Kurz, and Lemire, https://arxiv.org/abs/1611.07612, Figs. 9-10.
 define internal <8 x i32> @__popcnt_int32_v8(<8 x i32> %v) nounwind readnone alwaysinline {
   %v_bytes = bitcast <8 x i32> %v to <32 x i8>
   %lo = and <32 x i8> %v_bytes, splat (i8 15)
@@ -629,7 +631,8 @@ define internal <8 x i32> @__popcnt_int32_v8(<8 x i32> %v) nounwind readnone alw
   ret <8 x i32> %res
 }
 
-;; Use the nibble lookup for full and runtime masks. A known partial mask uses per-lane counts.
+;; Use scalar counts for a partial mask known at compile time.
+;; This lets LLVM drop the counts for inactive lanes.
 define <16 x i32> @__popcnt_int32_varying(<16 x i32> %v, <16 x i32> %mask) nounwind readnone alwaysinline {
 entry:
   %mask_known = call i1 @__is_compile_time_constant_mask(<16 x i32> %mask)
@@ -678,11 +681,10 @@ declare <64 x i8> @llvm.ctpop.v64i8(<64 x i8>) nounwind readnone
 declare i64 @llvm.vector.reduce.or.v8i64(<8 x i64>) nounwind readnone
 declare <4 x i64> @llvm.x86.avx2.psad.bw(<32 x i8>, <32 x i8>) nounwind readnone
 
-; Biased nibble tables: the low table holds 4 plus the nibble count and the
-; high table 4 minus it, so the VPSADBW absolute difference of the lookups is
-; the byte count and its qword sum is the 64-bit count, with no VPADDB.
-;; The two tables encode 4 + count(low) and 4 - count(high).
-;; VPSADBW subtracts these values and sums eight byte counts per i64 lane.
+;; Look up 4 + popcount(low) and 4 - popcount(high) for each byte.
+;; VPSADBW takes the absolute difference and sums eight bytes per i64.
+;; The offsets cancel, so no separate byte addition is needed.
+;; See Lemire et al., https://arxiv.org/abs/1709.07821, Fig. 2.
 define internal <4 x i64> @__popcnt_int64_v4_sad(<4 x i64> %v) nounwind readnone alwaysinline {
   %v_bytes = bitcast <4 x i64> %v to <32 x i8>
   %lo = and <32 x i8> %v_bytes, splat (i8 15)
@@ -701,13 +703,15 @@ define internal <4 x i64> @__popcnt_int64_v4_sad(<4 x i64> %v) nounwind readnone
                  i8 4, i8 3, i8 3, i8 2, i8 3, i8 2, i8 2, i8 1,
                  i8 3, i8 2, i8 2, i8 1, i8 2, i8 1, i8 1, i8 0>,
       <32 x i8> %hi)
-  ; The range keeps the 0..64 count known to later folds, as llvm.ctpop does.
+  ; A 64-bit value has at most 64 set bits. The range tells LLVM that.
   %sum = call range(i64 0, 65) <4 x i64> @llvm.x86.avx2.psad.bw(<32 x i8> %plus_lo, <32 x i8> %minus_hi)
   ret <4 x i64> %sum
 }
 
-;; Use the vector kernel for full and runtime masks. Known partial masks with at least four
-;; active lanes of one parity use the even or odd path. Other partial masks use per-lane counts.
+;; For a partial mask known at compile time, use scalar popcount unless at
+;; least four lanes are active and all are even or all are odd. In that case,
+;; pack that half of the vector before counting. Full and runtime masks use
+;; all lanes.
 define <16 x i32> @__popcnt_int64_varying(<16 x i64> %0, <16 x i32> %mask) nounwind readnone alwaysinline {
   %mask_known = call i1 @__is_compile_time_constant_mask(<16 x i32> %mask)
   br i1 %mask_known, label %known_mask, label %dyn_simd
@@ -731,11 +735,9 @@ check_odd:
   %use_odd = and i1 %m_dense, %m_odd_only
   br i1 %use_odd, label %odd_half, label %scalar_partial
 
-; Lanes 0,4,2,6 of each 256-bit pair are one vpunpcklqdq and 1,5,3,7 one
-; vpunpckhqdq. Counts fit in the low dword, so a qword permute and bitcast
-; leave each count in its own lane and zero in the neighbouring lane.
-; The mask is applied per qword before the bitcast, so an exact even or odd
-; mask folds to no blend at all.
+; The shuffle order lets LLVM pack even lanes with VPUNPCKLQDQ and odd
+; lanes with VPUNPCKHQDQ. Each 64-bit count fits in 32 bits. Use the other
+; 32 bits to zero the adjacent lane.
 even_half:
   %ev = shufflevector <16 x i64> %0, <16 x i64> poison,
       <8 x i32> <i32 0, i32 4, i32 2, i32 6, i32 8, i32 12, i32 10, i32 14>
@@ -744,19 +746,19 @@ even_half:
   %ev_test_active = trunc <8 x i32> %ev_test_lanes to <8 x i1>
   %ev_high = and <8 x i64> %ev, splat (i64 -256)
   %ev_live_high = select <8 x i1> %ev_test_active, <8 x i64> %ev_high, <8 x i64> zeroinitializer
-  ; Freeze each lane before reduction so defined high bits reach the test.
+  ; Freeze each lane before testing the high bits across the whole vector.
   %ev_defined_high = freeze <8 x i64> %ev_live_high
   %ev_high_dwords = bitcast <8 x i64> %ev_defined_high to <16 x i32>
   %ev_high_known = call i1 @__is_compile_time_constant_varying_int32(<16 x i32> %ev_high_dwords)
   br i1 %ev_high_known, label %even_known, label %even_wide
 
+; Count only the low byte if LLVM can prove the other bits are zero.
 even_known:
   %ev_any_high = call i64 @llvm.vector.reduce.or.v8i64(<8 x i64> %ev_defined_high)
   %ev_use_wide = icmp ne i64 %ev_any_high, 0
   br i1 %ev_use_wide, label %even_wide, label %even_byte
 
 even_wide:
-  ; Biased VPSADBW kernel with no VPADDB; its range still folds the bound below.
   %ev_q0 = shufflevector <8 x i64> %ev, <8 x i64> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 3>
   %ev_q1 = shufflevector <8 x i64> %ev, <8 x i64> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>
   %ev_c0 = call <4 x i64> @__popcnt_int64_v4_sad(<4 x i64> %ev_q0)
@@ -800,9 +802,6 @@ odd_half:
   %od_res = bitcast <8 x i64> %od_masked to <16 x i32>
   ret <16 x i32> %od_res
 
-; Runtime and all-on masks both take this path. The kernel's range attribute
-; keeps the 0..64 count known to later inlined counts, as llvm.ctpop did, and
-; a constant all-on mask folds the select away.
 dyn_simd:
   %dq_0 = shufflevector <16 x i64> %0, <16 x i64> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 3>
   %dq_1 = shufflevector <16 x i64> %0, <16 x i64> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>

@@ -42,8 +42,9 @@ define <WIDTH x i32> @__popcnt_int32_varying(<WIDTH x i32> %0, <WIDTH x MASK> %m
   ret <WIDTH x i32> %masked
 }
 
-;; A known full mask uses direct narrowing from i64 to i32.
-;; Other masks use explicit packing before zeroing inactive lanes.
+;; For a known full mask, count all eight lanes and keep the low 32 bits of
+;; each result. Otherwise, count two groups of four, pack the results, and
+;; zero the inactive lanes.
 define <WIDTH x i32> @__popcnt_int64_varying(<WIDTH x i64> %0, <WIDTH x MASK> %mask) nounwind readnone alwaysinline {
   %is_const = call i1 @llvm.is.constant.v8i1(<8 x i1> %mask)
   %mask_i8 = bitcast <8 x i1> %mask to i8

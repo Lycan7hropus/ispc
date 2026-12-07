@@ -1174,11 +1174,13 @@ define <16 x double> @__rsqrt_varying_double(<16 x double> %v) nounwind readonly
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; dot product
 
-;; Keep scalar per-lane counts when a partial execution mask is known at compile time.
 declare i32 @llvm.ctpop.i32(i32) nounwind readnone
 declare <64 x i8> @llvm.x86.avx512.pshuf.b.512(<64 x i8>, <64 x i8>) nounwind readnone
 
-;; For full and runtime masks, count bytes and sum four byte counts within each i32 lane.
+;; VPSHUFB looks up the bit count of each four-bit half of a byte. Add the
+;; two counts per byte, then sum four byte counts per i32 with shifts and adds.
+;; See Mula, Kurz, and Lemire, https://arxiv.org/abs/1611.07612, Figs. 9-10.
+;; Use scalar popcount if the compiler knows the mask is partial.
 define <WIDTH x i32> @__popcnt_int32_varying(<WIDTH x i32> %v, <WIDTH x MASK> %mask) nounwind readnone alwaysinline {
 entry:
   %known = call i1 @__is_compile_time_constant_mask(<WIDTH x MASK> %mask)
@@ -1231,7 +1233,7 @@ vector:
 
 declare <WIDTH x i64> @llvm.ctpop.TYPE_SUFFIX(i64)(<WIDTH x i64>) nounwind readnone
 
-;; Count i64 lanes with vector ctpop, narrow to i32, and zero inactive lanes.
+;; Count the bits in each 64-bit lane, keep the low 32 bits, and zero inactive lanes.
 define <WIDTH x i32> @__popcnt_int64_varying(<WIDTH x i64> %0, <WIDTH x MASK> %mask) nounwind readnone alwaysinline {
   %call = call <WIDTH x i64> @llvm.ctpop.TYPE_SUFFIX(i64)(<WIDTH x i64> %0)
   %trunc = trunc <WIDTH x i64> %call to <WIDTH x i32>

@@ -1161,7 +1161,9 @@ declare <32 x i8> @llvm.x86.avx2.pshuf.b(<32 x i8>, <32 x i8>) nounwind readnone
 declare <16 x i16> @llvm.x86.avx2.pmadd.ub.sw(<32 x i8>, <32 x i8>) nounwind readnone
 declare <8 x i32> @llvm.x86.avx2.pmadd.wd(<16 x i16>, <16 x i16>) nounwind readnone
 
-;; Count nibbles with VPSHUFB and sum four byte counts with two multiply-adds.
+;; VPSHUFB looks up the bit count of each four-bit half of a byte. Add the
+;; two counts per byte, then use two multiply-adds to sum four bytes per i32.
+;; See Mula, Kurz, and Lemire, https://arxiv.org/abs/1611.07612, Figs. 9-10.
 define internal <8 x i32> @__popcnt_v8i32(<8 x i32> %v) nounwind readnone alwaysinline {
   %b = bitcast <8 x i32> %v to <32 x i8>
   %lo = and <32 x i8> %b, splat (i8 15)
@@ -1190,7 +1192,8 @@ define internal <8 x i32> @__popcnt_v8i32(<8 x i32> %v) nounwind readnone always
   ret <8 x i32> %c_i32
 }
 
-;; Use two eight-lane chunks for full and runtime masks. A known partial mask uses per-lane counts.
+;; Split the input into two groups of eight to stay within 256-bit registers.
+;; Use scalar popcount if the compiler knows the mask is partial.
 define <WIDTH x i32> @__popcnt_int32_varying(<WIDTH x i32> %v, <WIDTH x MASK> %mask) nounwind readnone alwaysinline {
 entry:
   %mask_known = call i1 @__is_compile_time_constant_mask(<WIDTH x MASK> %mask)
@@ -1227,7 +1230,9 @@ scalar_path:
 
 bmi2_pdep_pext()
 
-;; int64 varying popcnt: nibble-LUT YMM lowering via ctpop.v4i64, narrowed per YMM with vpmovqd.
+;; Count four i64 lanes at a time to stay within 256-bit registers.
+;; Narrow each group to i32 before joining the results. Use scalar
+;; popcount if the compiler knows the mask is partial.
 declare i64 @llvm.ctpop.i64(i64) nounwind readnone
 declare <4 x i64> @llvm.ctpop.v4i64(<4 x i64>) nounwind readnone
 define(`popcnt64_lane', `

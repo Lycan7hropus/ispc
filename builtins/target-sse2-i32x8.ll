@@ -260,9 +260,9 @@ define i64 @__reduce_max_uint64(<8 x i64>) nounwind readnone {
 reduce_equal(8)
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; For a full mask, LLVM lowers vector ctpop to packed byte arithmetic and PSADBW.
-;; For other masks, count per lane and zero inactive lanes. A known mask lets LLVM
-;; fold the branch and remove unused counts.
+;; A full mask uses vector popcount. LLVM counts bits with packed byte
+;; arithmetic and uses PSADBW to sum the bytes in each 64-bit lane.
+;; For a partial mask, use scalar popcount and zero inactive lanes.
 declare <8 x i64> @llvm.ctpop.v8i64(<8 x i64>) nounwind readnone
 declare i64 @llvm.ctpop.i64(i64) nounwind readnone
 

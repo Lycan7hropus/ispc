@@ -1017,13 +1017,10 @@ done:                                             ; preds = %loop
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; popcnt
 
-;; Varying int64: two-table nibble lookup with a single vpsadbw per 4 x i64
-;; (Lemire, Kurz, Rupp, "Roaring bitmaps: implementation of an optimized
-;; software library", 2018, fig. 2). The tables hold 4 + popcount(nibble) and
-;; 4 - popcount(nibble); vpsadbw sums |pos - neg| = popcount(lo) + popcount(hi)
-;; over the eight bytes of every i64, so no vpaddb is needed. On AVX2 this
-;; replaces eight scalar POPCNTs plus the extract/insert packing of the generic
-;; implementation.
+;; Look up 4 + popcount(low) and 4 - popcount(high) for each byte.
+;; VPSADBW takes the absolute difference and sums eight bytes per i64.
+;; The offsets cancel, so no separate byte addition is needed.
+;; See Lemire et al., https://arxiv.org/abs/1709.07821, Fig. 2.
 declare <32 x i8> @llvm.x86.avx2.pshuf.b(<32 x i8>, <32 x i8>) nounwind readnone
 declare <4 x i64> @llvm.x86.avx2.psad.bw(<32 x i8>, <32 x i8>) nounwind readnone
 
@@ -1047,15 +1044,12 @@ define <4 x i64> @__popcnt_int64_x4_lookup(<4 x i64> %v) nounwind readnone alway
   ret <4 x i64> %sum
 }
 
-;; Mask tier: when the mask is a compile-time constant that is not all-on
-;; (e.g. "if ((programIndex & 1) == 0)" after inlining), use the generic
-;; per-lane scalar form instead, so LLVM deletes the POPCNTs of inactive lanes
-;; as it does for the stock builtin. Runtime and all-on masks take the lookup.
+;; Use scalar counts for a partial mask known at compile time.
+;; This lets LLVM drop the counts for inactive lanes.
 declare i64 @llvm.ctpop.i64(i64) nounwind readnone
 
 define <8 x i32> @__popcnt_int64_varying(<8 x i64> %v, <8 x i32> %mask) nounwind readnone alwaysinline {
 entry:
-  ; Same select as the generic "mask ? r : 0": inactive lanes are zero.
   %active = icmp ne <8 x i32> %mask, zeroinitializer
   %kc = call i1 @llvm.is.constant.v8i32(<8 x i32> %mask)
   %mb = bitcast <8 x i1> %active to i8
@@ -1064,7 +1058,6 @@ entry:
   br i1 %usescalar, label %scalar, label %lookup
 
 scalar:
-  ; generic.ispc __popcnt_int64_varying: extract, scalar popcnt, insert per lane
   %x0 = extractelement <8 x i64> %v, i32 0
   %p0 = call i64 @llvm.ctpop.i64(i64 %x0)
   %t0 = trunc i64 %p0 to i32
@@ -1091,13 +1084,14 @@ lookup:
 }
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; Varying population count. Constant partial masks retain scalar POPCNT.
 declare i1 @llvm.is.constant.v8i32(<8 x i32>)
 declare <32 x i8> @llvm.ctpop.v32i8(<32 x i8>)
 declare <16 x i16> @llvm.x86.avx2.pmadd.ub.sw(<32 x i8>, <32 x i8>)
 declare <8 x i32> @llvm.x86.avx2.pmadd.wd(<16 x i16>, <16 x i16>)
 
-;; Sum each group of four byte counts with two multiply-adds whose weights are all one.
+;; Count the bits in each byte. Two multiply-adds with weights of one
+;; sum the four byte counts per i32. A constant partial mask uses scalar
+;; popcount so LLVM can drop the counts for inactive lanes.
 define <8 x i32> @__popcnt_int32_varying(<8 x i32> %value, <8 x i32> %mask) nounwind readnone alwaysinline {
 entry:
   %known = call i1 @llvm.is.constant.v8i32(<8 x i32> %mask)

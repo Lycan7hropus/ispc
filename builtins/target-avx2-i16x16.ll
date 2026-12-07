@@ -515,7 +515,8 @@ define(`popcnt_int64_lane', `
   %ps$1 = select i1 %pm$1, i32 %pt$1, i32 0
   %pi$1 = insertelement <WIDTH x i32> $2, i32 %ps$1, i32 $1')
 
-;; Use per-lane counts when a constant mask enables at most eight lanes. Otherwise count the vector.
+;; Use scalar popcount if the compiler knows that at most eight lanes are active.
+;; Otherwise, use LLVM's vector popcount.
 define <WIDTH x i32> @__popcnt_int64_varying(<WIDTH x i64> %v, <WIDTH x MASK> %mask) nounwind readnone alwaysinline {
   %m1 = trunc <WIDTH x MASK> %mask to <WIDTH x i1>
   %bits = bitcast <WIDTH x i1> %m1 to i16
@@ -766,7 +767,8 @@ declare i32 @llvm.ctpop.i32(i32) nounwind readnone
 declare <64 x i8> @llvm.ctpop.v64i8(<64 x i8>) nounwind readnone
 declare <WIDTH x i32> @llvm.ctpop.TYPE_SUFFIX(i32)(<WIDTH x i32>) nounwind readnone
 
-;; For full or runtime masks, count bytes and sum each group of four with shifts and adds.
+;; Use scalar popcount for a partial mask known at compile time. Otherwise,
+;; count the bits in each byte and sum four byte counts per i32.
 define <WIDTH x i32> @__popcnt_int32_varying(<WIDTH x i32> %0, <WIDTH x MASK> %mask) nounwind readnone alwaysinline {
   %is_const = call i1 @llvm.is.constant.v16i16(<WIDTH x MASK> %mask)
   %mask_as_i1 = trunc <WIDTH x MASK> %mask to <WIDTH x i1>

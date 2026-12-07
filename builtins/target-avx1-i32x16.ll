@@ -658,7 +658,9 @@ declare i64 @llvm.ctpop.i64(i64) nounwind readnone
 declare <16 x i8> @llvm.x86.ssse3.pshuf.b.128(<16 x i8>, <16 x i8>) nounwind readnone
 declare <2 x i64> @llvm.x86.sse2.psad.bw(<16 x i8>, <16 x i8>) nounwind readnone
 
-;; Look up both nibbles of each byte with PSHUFB. PSADBW sums eight byte counts per i64 lane.
+;; PSHUFB looks up the bit count of each four-bit half of a byte.
+;; Add the two counts, then use PSADBW to sum eight bytes per i64.
+;; See Mula, Kurz, and Lemire, https://arxiv.org/abs/1611.07612, Figs. 9-10.
 define internal <2 x i64> @__popcnt_i64x2_xmm(<2 x i64> %v) nounwind readnone alwaysinline {
   %v_bytes = bitcast <2 x i64> %v to <16 x i8>
   %lo_nib = and <16 x i8> %v_bytes, splat (i8 15)
@@ -678,7 +680,8 @@ define internal <2 x i64> @__popcnt_i64x2_xmm(<2 x i64> %v) nounwind readnone al
   ret <2 x i64> %sum
 }
 
-;; Use per-lane counts for a known partial mask so LLVM can remove inactive lane work.
+;; Use scalar counts for a partial mask known at compile time.
+;; This lets LLVM drop the counts for inactive lanes.
 define <WIDTH x i32> @__popcnt_int64_varying(<WIDTH x i64> %0, <WIDTH x MASK> %mask) nounwind readnone alwaysinline {
 entry:
   %is_const = call i1 @llvm.is.constant.v16i32(<16 x i32> %mask)
