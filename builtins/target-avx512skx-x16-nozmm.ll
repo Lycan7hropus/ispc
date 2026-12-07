@@ -1161,9 +1161,13 @@ declare <32 x i8> @llvm.x86.avx2.pshuf.b(<32 x i8>, <32 x i8>) nounwind readnone
 declare <16 x i16> @llvm.x86.avx2.pmadd.ub.sw(<32 x i8>, <32 x i8>) nounwind readnone
 declare <8 x i32> @llvm.x86.avx2.pmadd.wd(<16 x i16>, <16 x i16>) nounwind readnone
 
-;; VPSHUFB looks up the bit count of each four-bit half of a byte. Add the
-;; two counts per byte, then use two multiply-adds to sum four bytes per i32.
-;; See Mula, Kurz, and Lemire, https://arxiv.org/abs/1611.07612, Figs. 9-10.
+;; Count the set bits in eight 32-bit lanes. VPSHUFB looks up the count for
+;; each four-bit half of a byte. See Fig. 10 in Mula, Kurz, and Lemire,
+;; Faster Population Counts Using AVX2 Instructions, https://arxiv.org/abs/1611.07612.
+;;
+;; Add the two counts for each byte. With weights of one, VPMADDUBSW adds
+;; adjacent byte counts and VPMADDWD adds the pairs. The result is one count
+;; for each group of four bytes.
 define internal <8 x i32> @__popcnt_v8i32(<8 x i32> %v) nounwind readnone alwaysinline {
   %b = bitcast <8 x i32> %v to <32 x i8>
   %lo = and <32 x i8> %b, splat (i8 15)
