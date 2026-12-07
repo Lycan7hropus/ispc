@@ -1206,8 +1206,12 @@ vector:
   %v_shr = lshr <16 x i32> %v, splat (i32 4)
   %v_shr_b = bitcast <16 x i32> %v_shr to <64 x i8>
   %hi = and <64 x i8> %v_shr_b, %lo_mask
-  %lut = bitcast <16 x i32> <i32 33620224, i32 50463233, i32 50463233, i32 67306242, i32 33620224, i32 50463233, i32 50463233, i32 67306242,
-                             i32 33620224, i32 50463233, i32 50463233, i32 67306242, i32 33620224, i32 50463233, i32 50463233, i32 67306242> to <64 x i8>
+  ; Each 128-bit block has one lookup entry for each possible nibble.
+  %lut = bitcast <16 x i32>
+      <i32 33620224, i32 50463233, i32 50463233, i32 67306242,
+       i32 33620224, i32 50463233, i32 50463233, i32 67306242,
+       i32 33620224, i32 50463233, i32 50463233, i32 67306242,
+       i32 33620224, i32 50463233, i32 50463233, i32 67306242> to <64 x i8>
   %c_lo = call <64 x i8> @llvm.x86.avx512.pshuf.b.512(<64 x i8> %lut, <64 x i8> %lo)
   %c_hi = call <64 x i8> @llvm.x86.avx512.pshuf.b.512(<64 x i8> %lut, <64 x i8> %hi)
   %sum_b = add <64 x i8> %c_lo, %c_hi

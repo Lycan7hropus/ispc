@@ -490,7 +490,8 @@ simd:
   %s3_32 = bitcast <2 x i64> %s3 to <4 x i32>
   %lo4 = shufflevector <4 x i32> %s0_32, <4 x i32> %s1_32, <4 x i32> <i32 0, i32 2, i32 4, i32 6>
   %hi4 = shufflevector <4 x i32> %s2_32, <4 x i32> %s3_32, <4 x i32> <i32 0, i32 2, i32 4, i32 6>
-  %res8 = shufflevector <4 x i32> %lo4, <4 x i32> %hi4, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
+  %res8 = shufflevector <4 x i32> %lo4, <4 x i32> %hi4,
+      <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
   %clamped = and <8 x i32> %res8, splat (i32 127)
   %mask_i1 = icmp ne <8 x i16> %mask, zeroinitializer
   %masked = select <8 x i1> %mask_i1, <8 x i32> %clamped, <8 x i32> zeroinitializer

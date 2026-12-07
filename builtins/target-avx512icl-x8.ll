@@ -64,7 +64,8 @@ masked_pack:
   %hi_shl = shl <4 x i64> %hi_cnt, splat (i64 32)
   %merged64 = or <4 x i64> %lo_cnt, %hi_shl
   %merged32 = bitcast <4 x i64> %merged64 to <8 x i32>
-  %packed = shufflevector <8 x i32> %merged32, <8 x i32> poison, <8 x i32> <i32 0, i32 2, i32 4, i32 6, i32 1, i32 3, i32 5, i32 7>
+  %packed = shufflevector <8 x i32> %merged32, <8 x i32> poison,
+      <8 x i32> <i32 0, i32 2, i32 4, i32 6, i32 1, i32 3, i32 5, i32 7>
   %masked = select <WIDTH x i1> %mask, <WIDTH x i32> %packed, <WIDTH x i32> zeroinitializer
   ret <WIDTH x i32> %masked
 }

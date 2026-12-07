@@ -607,14 +607,18 @@ define internal <8 x i32> @__popcnt_int32_v8(<8 x i32> %v) nounwind readnone alw
   %v_shr4 = lshr <8 x i32> %v, splat (i32 4)
   %v_shr4_bytes = bitcast <8 x i32> %v_shr4 to <32 x i8>
   %hi = and <32 x i8> %v_shr4_bytes, splat (i8 15)
-  %cnt_lo = call <32 x i8> @llvm.x86.avx2.pshuf.b(<32 x i8> <i8 0, i8 1, i8 1, i8 2, i8 1, i8 2, i8 2, i8 3,
-                                                             i8 1, i8 2, i8 2, i8 3, i8 2, i8 3, i8 3, i8 4,
-                                                             i8 0, i8 1, i8 1, i8 2, i8 1, i8 2, i8 2, i8 3,
-                                                             i8 1, i8 2, i8 2, i8 3, i8 2, i8 3, i8 3, i8 4>, <32 x i8> %lo)
-  %cnt_hi = call <32 x i8> @llvm.x86.avx2.pshuf.b(<32 x i8> <i8 0, i8 1, i8 1, i8 2, i8 1, i8 2, i8 2, i8 3,
-                                                             i8 1, i8 2, i8 2, i8 3, i8 2, i8 3, i8 3, i8 4,
-                                                             i8 0, i8 1, i8 1, i8 2, i8 1, i8 2, i8 2, i8 3,
-                                                             i8 1, i8 2, i8 2, i8 3, i8 2, i8 3, i8 3, i8 4>, <32 x i8> %hi)
+  %cnt_lo = call <32 x i8> @llvm.x86.avx2.pshuf.b(
+      <32 x i8> <i8 0, i8 1, i8 1, i8 2, i8 1, i8 2, i8 2, i8 3,
+                 i8 1, i8 2, i8 2, i8 3, i8 2, i8 3, i8 3, i8 4,
+                 i8 0, i8 1, i8 1, i8 2, i8 1, i8 2, i8 2, i8 3,
+                 i8 1, i8 2, i8 2, i8 3, i8 2, i8 3, i8 3, i8 4>,
+      <32 x i8> %lo)
+  %cnt_hi = call <32 x i8> @llvm.x86.avx2.pshuf.b(
+      <32 x i8> <i8 0, i8 1, i8 1, i8 2, i8 1, i8 2, i8 2, i8 3,
+                 i8 1, i8 2, i8 2, i8 3, i8 2, i8 3, i8 3, i8 4,
+                 i8 0, i8 1, i8 1, i8 2, i8 1, i8 2, i8 2, i8 3,
+                 i8 1, i8 2, i8 2, i8 3, i8 2, i8 3, i8 3, i8 4>,
+      <32 x i8> %hi)
   %byte_sum = add <32 x i8> %cnt_lo, %cnt_hi
   %b32 = bitcast <32 x i8> %byte_sum to <8 x i32>
   %s8 = lshr <8 x i32> %b32, splat (i32 8)
@@ -637,12 +641,15 @@ known_mask:
   br i1 %allon, label %vec_path, label %scalar_path
 
 vec_path:
-  %v_lo = shufflevector <16 x i32> %v, <16 x i32> poison, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
-  %v_hi = shufflevector <16 x i32> %v, <16 x i32> poison, <8 x i32> <i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>
+  %v_lo = shufflevector <16 x i32> %v, <16 x i32> poison,
+      <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
+  %v_hi = shufflevector <16 x i32> %v, <16 x i32> poison,
+      <8 x i32> <i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>
   %c_lo = call <8 x i32> @__popcnt_int32_v8(<8 x i32> %v_lo)
   %c_hi = call <8 x i32> @__popcnt_int32_v8(<8 x i32> %v_hi)
-  %vec_cnt = shufflevector <8 x i32> %c_lo, <8 x i32> %c_hi, <16 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7,
-                                                                         i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>
+  %vec_cnt = shufflevector <8 x i32> %c_lo, <8 x i32> %c_hi,
+      <16 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7,
+                  i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>
   %vec_mask_i1 = trunc <16 x i32> %mask to <16 x i1>
   %vec_res = select <16 x i1> %vec_mask_i1, <16 x i32> %vec_cnt, <16 x i32> zeroinitializer
   ret <16 x i32> %vec_res
@@ -682,14 +689,18 @@ define internal <4 x i64> @__popcnt_int64_v4_sad(<4 x i64> %v) nounwind readnone
   %v_shr4 = lshr <4 x i64> %v, splat (i64 4)
   %v_shr4_bytes = bitcast <4 x i64> %v_shr4 to <32 x i8>
   %hi = and <32 x i8> %v_shr4_bytes, splat (i8 15)
-  %plus_lo = call <32 x i8> @llvm.x86.avx2.pshuf.b(<32 x i8> <i8 4, i8 5, i8 5, i8 6, i8 5, i8 6, i8 6, i8 7,
-                                                              i8 5, i8 6, i8 6, i8 7, i8 6, i8 7, i8 7, i8 8,
-                                                              i8 4, i8 5, i8 5, i8 6, i8 5, i8 6, i8 6, i8 7,
-                                                              i8 5, i8 6, i8 6, i8 7, i8 6, i8 7, i8 7, i8 8>, <32 x i8> %lo)
-  %minus_hi = call <32 x i8> @llvm.x86.avx2.pshuf.b(<32 x i8> <i8 4, i8 3, i8 3, i8 2, i8 3, i8 2, i8 2, i8 1,
-                                                               i8 3, i8 2, i8 2, i8 1, i8 2, i8 1, i8 1, i8 0,
-                                                               i8 4, i8 3, i8 3, i8 2, i8 3, i8 2, i8 2, i8 1,
-                                                               i8 3, i8 2, i8 2, i8 1, i8 2, i8 1, i8 1, i8 0>, <32 x i8> %hi)
+  %plus_lo = call <32 x i8> @llvm.x86.avx2.pshuf.b(
+      <32 x i8> <i8 4, i8 5, i8 5, i8 6, i8 5, i8 6, i8 6, i8 7,
+                 i8 5, i8 6, i8 6, i8 7, i8 6, i8 7, i8 7, i8 8,
+                 i8 4, i8 5, i8 5, i8 6, i8 5, i8 6, i8 6, i8 7,
+                 i8 5, i8 6, i8 6, i8 7, i8 6, i8 7, i8 7, i8 8>,
+      <32 x i8> %lo)
+  %minus_hi = call <32 x i8> @llvm.x86.avx2.pshuf.b(
+      <32 x i8> <i8 4, i8 3, i8 3, i8 2, i8 3, i8 2, i8 2, i8 1,
+                 i8 3, i8 2, i8 2, i8 1, i8 2, i8 1, i8 1, i8 0,
+                 i8 4, i8 3, i8 3, i8 2, i8 3, i8 2, i8 2, i8 1,
+                 i8 3, i8 2, i8 2, i8 1, i8 2, i8 1, i8 1, i8 0>,
+      <32 x i8> %hi)
   ; The range keeps the 0..64 count known to later folds, as llvm.ctpop does.
   %sum = call range(i64 0, 65) <4 x i64> @llvm.x86.avx2.psad.bw(<32 x i8> %plus_lo, <32 x i8> %minus_hi)
   ret <4 x i64> %sum
@@ -726,8 +737,10 @@ check_odd:
 ; The mask is applied per qword before the bitcast, so an exact even or odd
 ; mask folds to no blend at all.
 even_half:
-  %ev = shufflevector <16 x i64> %0, <16 x i64> poison, <8 x i32> <i32 0, i32 4, i32 2, i32 6, i32 8, i32 12, i32 10, i32 14>
-  %ev_test_lanes = shufflevector <16 x i32> %mask, <16 x i32> poison, <8 x i32> <i32 0, i32 4, i32 2, i32 6, i32 8, i32 12, i32 10, i32 14>
+  %ev = shufflevector <16 x i64> %0, <16 x i64> poison,
+      <8 x i32> <i32 0, i32 4, i32 2, i32 6, i32 8, i32 12, i32 10, i32 14>
+  %ev_test_lanes = shufflevector <16 x i32> %mask, <16 x i32> poison,
+      <8 x i32> <i32 0, i32 4, i32 2, i32 6, i32 8, i32 12, i32 10, i32 14>
   %ev_test_active = trunc <8 x i32> %ev_test_lanes to <8 x i1>
   %ev_high = and <8 x i64> %ev, splat (i64 -256)
   %ev_live_high = select <8 x i1> %ev_test_active, <8 x i64> %ev_high, <8 x i64> zeroinitializer
@@ -748,9 +761,12 @@ even_wide:
   %ev_q1 = shufflevector <8 x i64> %ev, <8 x i64> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>
   %ev_c0 = call <4 x i64> @__popcnt_int64_v4_sad(<4 x i64> %ev_q0)
   %ev_c1 = call <4 x i64> @__popcnt_int64_v4_sad(<4 x i64> %ev_q1)
-  %ev_cnt = shufflevector <4 x i64> %ev_c0, <4 x i64> %ev_c1, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
-  %ev_ord = shufflevector <8 x i64> %ev_cnt, <8 x i64> poison, <8 x i32> <i32 0, i32 2, i32 1, i32 3, i32 4, i32 6, i32 5, i32 7>
-  %ev_lanes = shufflevector <16 x i32> %mask, <16 x i32> poison, <8 x i32> <i32 0, i32 2, i32 4, i32 6, i32 8, i32 10, i32 12, i32 14>
+  %ev_cnt = shufflevector <4 x i64> %ev_c0, <4 x i64> %ev_c1,
+      <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
+  %ev_ord = shufflevector <8 x i64> %ev_cnt, <8 x i64> poison,
+      <8 x i32> <i32 0, i32 2, i32 1, i32 3, i32 4, i32 6, i32 5, i32 7>
+  %ev_lanes = shufflevector <16 x i32> %mask, <16 x i32> poison,
+      <8 x i32> <i32 0, i32 2, i32 4, i32 6, i32 8, i32 10, i32 12, i32 14>
   %ev_mask_as_i1 = trunc <8 x i32> %ev_lanes to <8 x i1>
   %ev_masked = select <8 x i1> %ev_mask_as_i1, <8 x i64> %ev_ord, <8 x i64> zeroinitializer
   %ev_res = bitcast <8 x i64> %ev_masked to <16 x i32>
@@ -771,11 +787,14 @@ even_byte:
   ret <16 x i32> %ev_byte_bounded
 
 odd_half:
-  %od = shufflevector <16 x i64> %0, <16 x i64> poison, <8 x i32> <i32 1, i32 5, i32 3, i32 7, i32 9, i32 13, i32 11, i32 15>
+  %od = shufflevector <16 x i64> %0, <16 x i64> poison,
+      <8 x i32> <i32 1, i32 5, i32 3, i32 7, i32 9, i32 13, i32 11, i32 15>
   %od_cnt = call <8 x i64> @llvm.ctpop.v8i64(<8 x i64> %od)
   %od_hi = shl <8 x i64> %od_cnt, splat (i64 32)
-  %od_ord = shufflevector <8 x i64> %od_hi, <8 x i64> poison, <8 x i32> <i32 0, i32 2, i32 1, i32 3, i32 4, i32 6, i32 5, i32 7>
-  %od_lanes = shufflevector <16 x i32> %mask, <16 x i32> poison, <8 x i32> <i32 1, i32 3, i32 5, i32 7, i32 9, i32 11, i32 13, i32 15>
+  %od_ord = shufflevector <8 x i64> %od_hi, <8 x i64> poison,
+      <8 x i32> <i32 0, i32 2, i32 1, i32 3, i32 4, i32 6, i32 5, i32 7>
+  %od_lanes = shufflevector <16 x i32> %mask, <16 x i32> poison,
+      <8 x i32> <i32 1, i32 3, i32 5, i32 7, i32 9, i32 11, i32 13, i32 15>
   %od_mask_as_i1 = trunc <8 x i32> %od_lanes to <8 x i1>
   %od_masked = select <8 x i1> %od_mask_as_i1, <8 x i64> %od_ord, <8 x i64> zeroinitializer
   %od_res = bitcast <8 x i64> %od_masked to <16 x i32>
@@ -793,10 +812,13 @@ dyn_simd:
   %dc_1 = call <4 x i64> @__popcnt_int64_v4_sad(<4 x i64> %dq_1)
   %dc_2 = call <4 x i64> @__popcnt_int64_v4_sad(<4 x i64> %dq_2)
   %dc_3 = call <4 x i64> @__popcnt_int64_v4_sad(<4 x i64> %dq_3)
-  %dc_lo = shufflevector <4 x i64> %dc_0, <4 x i64> %dc_1, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
-  %dc_hi = shufflevector <4 x i64> %dc_2, <4 x i64> %dc_3, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
-  %dc = shufflevector <8 x i64> %dc_lo, <8 x i64> %dc_hi, <16 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7,
-                                                                      i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>
+  %dc_lo = shufflevector <4 x i64> %dc_0, <4 x i64> %dc_1,
+      <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
+  %dc_hi = shufflevector <4 x i64> %dc_2, <4 x i64> %dc_3,
+      <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
+  %dc = shufflevector <8 x i64> %dc_lo, <8 x i64> %dc_hi,
+      <16 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7,
+                  i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>
   %dc_trunc = trunc <16 x i64> %dc to <16 x i32>
   %dmask_as_i1 = trunc <16 x i32> %mask to <16 x i1>
   %dmasked = select <16 x i1> %dmask_as_i1, <16 x i32> %dc_trunc, <16 x i32> zeroinitializer

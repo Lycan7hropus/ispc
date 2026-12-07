@@ -1032,12 +1032,16 @@ define <4 x i64> @__popcnt_int64_x4_lookup(<4 x i64> %v) nounwind readnone alway
   %low = and <32 x i8> %bytes, splat (i8 15)
   %high = lshr <32 x i8> %bytes, splat (i8 4)
   %pos = call <32 x i8> @llvm.x86.avx2.pshuf.b(
-      <32 x i8> <i8 4, i8 5, i8 5, i8 6, i8 5, i8 6, i8 6, i8 7, i8 5, i8 6, i8 6, i8 7, i8 6, i8 7, i8 7, i8 8,
-                 i8 4, i8 5, i8 5, i8 6, i8 5, i8 6, i8 6, i8 7, i8 5, i8 6, i8 6, i8 7, i8 6, i8 7, i8 7, i8 8>,
+      <32 x i8> <i8 4, i8 5, i8 5, i8 6, i8 5, i8 6, i8 6, i8 7,
+                 i8 5, i8 6, i8 6, i8 7, i8 6, i8 7, i8 7, i8 8,
+                 i8 4, i8 5, i8 5, i8 6, i8 5, i8 6, i8 6, i8 7,
+                 i8 5, i8 6, i8 6, i8 7, i8 6, i8 7, i8 7, i8 8>,
       <32 x i8> %low)
   %neg = call <32 x i8> @llvm.x86.avx2.pshuf.b(
-      <32 x i8> <i8 4, i8 3, i8 3, i8 2, i8 3, i8 2, i8 2, i8 1, i8 3, i8 2, i8 2, i8 1, i8 2, i8 1, i8 1, i8 0,
-                 i8 4, i8 3, i8 3, i8 2, i8 3, i8 2, i8 2, i8 1, i8 3, i8 2, i8 2, i8 1, i8 2, i8 1, i8 1, i8 0>,
+      <32 x i8> <i8 4, i8 3, i8 3, i8 2, i8 3, i8 2, i8 2, i8 1,
+                 i8 3, i8 2, i8 2, i8 1, i8 2, i8 1, i8 1, i8 0,
+                 i8 4, i8 3, i8 3, i8 2, i8 3, i8 2, i8 2, i8 1,
+                 i8 3, i8 2, i8 2, i8 1, i8 2, i8 1, i8 1, i8 0>,
       <32 x i8> %high)
   %sum = call <4 x i64> @llvm.x86.avx2.psad.bw(<32 x i8> %pos, <32 x i8> %neg)
   ret <4 x i64> %sum

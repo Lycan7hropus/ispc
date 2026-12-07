@@ -665,10 +665,14 @@ define internal <2 x i64> @__popcnt_i64x2_xmm(<2 x i64> %v) nounwind readnone al
   %v_shr = lshr <2 x i64> %v, splat (i64 4)
   %v_shr_bytes = bitcast <2 x i64> %v_shr to <16 x i8>
   %hi_nib = and <16 x i8> %v_shr_bytes, splat (i8 15)
-  %cnt_lo = call <16 x i8> @llvm.x86.ssse3.pshuf.b.128(<16 x i8> <i8 0, i8 1, i8 1, i8 2, i8 1, i8 2, i8 2, i8 3,
-                                                                  i8 1, i8 2, i8 2, i8 3, i8 2, i8 3, i8 3, i8 4>, <16 x i8> %lo_nib)
-  %cnt_hi = call <16 x i8> @llvm.x86.ssse3.pshuf.b.128(<16 x i8> <i8 0, i8 1, i8 1, i8 2, i8 1, i8 2, i8 2, i8 3,
-                                                                  i8 1, i8 2, i8 2, i8 3, i8 2, i8 3, i8 3, i8 4>, <16 x i8> %hi_nib)
+  %cnt_lo = call <16 x i8> @llvm.x86.ssse3.pshuf.b.128(
+      <16 x i8> <i8 0, i8 1, i8 1, i8 2, i8 1, i8 2, i8 2, i8 3,
+                 i8 1, i8 2, i8 2, i8 3, i8 2, i8 3, i8 3, i8 4>,
+      <16 x i8> %lo_nib)
+  %cnt_hi = call <16 x i8> @llvm.x86.ssse3.pshuf.b.128(
+      <16 x i8> <i8 0, i8 1, i8 1, i8 2, i8 1, i8 2, i8 2, i8 3,
+                 i8 1, i8 2, i8 2, i8 3, i8 2, i8 3, i8 3, i8 4>,
+      <16 x i8> %hi_nib)
   %cnt_bytes = add <16 x i8> %cnt_lo, %cnt_hi
   %sum = call <2 x i64> @llvm.x86.sse2.psad.bw(<16 x i8> %cnt_bytes, <16 x i8> zeroinitializer)
   ret <2 x i64> %sum
@@ -731,10 +735,13 @@ simd:
   %q2 = shufflevector <4 x i32> %b4, <4 x i32> %b5, <4 x i32> <i32 0, i32 2, i32 4, i32 6>
   %q3 = shufflevector <4 x i32> %b6, <4 x i32> %b7, <4 x i32> <i32 0, i32 2, i32 4, i32 6>
 
-  %h0 = shufflevector <4 x i32> %q0, <4 x i32> %q1, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
-  %h1 = shufflevector <4 x i32> %q2, <4 x i32> %q3, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
-  %res = shufflevector <8 x i32> %h0, <8 x i32> %h1, <16 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7,
-                                                                 i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>
+  %h0 = shufflevector <4 x i32> %q0, <4 x i32> %q1,
+      <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
+  %h1 = shufflevector <4 x i32> %q2, <4 x i32> %q3,
+      <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
+  %res = shufflevector <8 x i32> %h0, <8 x i32> %h1,
+      <16 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7,
+                  i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>
   %simd_masked = select <16 x i1> %mask_as_i1, <16 x i32> %res, <16 x i32> zeroinitializer
   ret <16 x i32> %simd_masked
 }

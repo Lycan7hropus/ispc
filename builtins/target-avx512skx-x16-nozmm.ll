@@ -1261,8 +1261,10 @@ vector_path:
   %pt1 = trunc <4 x i64> %pc1 to <4 x i32>
   %pt2 = trunc <4 x i64> %pc2 to <4 x i32>
   %pt3 = trunc <4 x i64> %pc3 to <4 x i32>
-  %plo = shufflevector <4 x i32> %pt0, <4 x i32> %pt1, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
-  %phi = shufflevector <4 x i32> %pt2, <4 x i32> %pt3, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
+  %plo = shufflevector <4 x i32> %pt0, <4 x i32> %pt1,
+      <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
+  %phi = shufflevector <4 x i32> %pt2, <4 x i32> %pt3,
+      <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
   v8tov16(i32, %plo, %phi, %pres)
   %masked = select <16 x i1> %mask, <16 x i32> %pres, <16 x i32> zeroinitializer
   ret <16 x i32> %masked
